@@ -4,33 +4,144 @@ const os = require('node:os');
 const net = require('node:net');
 const crypto = require('node:crypto');
 const readline = require('node:readline');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 
-const HUB_DIR = path.resolve(
-  process.env.CINDY_AUTOMATION_HUB_DIR ||
-  path.join(os.homedir(), 'Documents', 'cindy', 'local-pc', 'automation-hub')
+const DEFAULT_HUB_DIR = path.resolve(
+  process.platform === 'darwin'
+    ? path.join(os.homedir(), 'Library', 'Application Support', 'cindy-automation-hub')
+    : path.join(os.homedir(), 'Documents', 'cindy', 'local-pc', 'automation-hub')
 );
+const HUB_DIR = path.resolve(process.env.CINDY_AUTOMATION_HUB_DIR || DEFAULT_HUB_DIR);
 const JOBS_FILE = path.join(HUB_DIR, 'jobs.json');
 const STATE_FILE = path.join(HUB_DIR, 'state.json');
 const LOGS_DIR = path.join(HUB_DIR, 'logs');
 const CLEANUP_CONFIG_FILE = path.join(HUB_DIR, 'cleanup-config.json');
-const SCHEDULE_ARCHIVE_DIR = path.join(
-  os.homedir(),
-  'Documents',
-  'cindy',
-  'local-pc',
-  'logs',
-  'schedule-archive'
-);
+const SCHEDULE_ARCHIVE_DIR =
+  process.platform === 'darwin'
+    ? path.join(HUB_DIR, 'schedule-archive')
+    : path.join(os.homedir(), 'Documents', 'cindy', 'local-pc', 'logs', 'schedule-archive');
 const DAEMON_SCRIPT = path.join(HUB_DIR, 'daemon.mjs');
 const LAUNCHER_VBS = path.join(HUB_DIR, 'launch-daemon.vbs');
+const LAUNCHER_SH = path.join(HUB_DIR, 'launch-daemon.sh');
+const DEFAULT_LAUNCHD_LABEL = process.env.CINDY_AUTOMATION_HUB_LAUNCHD_LABEL || 'com.cindy.automation-hub';
 
-const HUB_HASH = crypto.createHash('sha256').update(HUB_DIR.toLowerCase()).digest('hex').slice(0, 12);
-const PIPE_PATH =
-  process.env.CINDY_AUTOMATION_HUB_PIPE ||
-  (process.platform === 'win32'
-    ? `\\\\.\\pipe\\cindy-automation-hub-${HUB_HASH}`
-    : path.join(HUB_DIR, 'daemon.sock'));
+function resolvePipePath(hubDir, platform = process.platform, env = process.env) {
+  if (env && env.CINDY_AUTOMATION_HUB_PIPE) {
+    return env.CINDY_AUTOMATION_HUB_PIPE;
+  }
+  const resolved = path.resolve(hubDir);
+  const hash = crypto.createHash('sha256').update(resolved.toLowerCase()).digest('hex').slice(0, 12);
+  if (platform === 'win32') {
+    return `\\\\.\\pipe\\cindy-automation-hub-${hash}`;
+  }
+  const localSock = path.join(resolved, 'daemon.sock');
+  // macOS sockaddr_un.sun_path max is 104 bytes (103 + NUL)
+  if (Buffer.byteLength(localSock, 'utf8') <= 96) {
+    return localSock;
+  }
+  const tmpSock = path.join(os.tmpdir(), `cindy-hub-${hash}.sock`);
+  if (Buffer.byteLength(tmpSock, 'utf8') <= 96) {
+    return tmpSock;
+  }
+  return `/tmp/cindy-hub-${hash}.sock`;
+}
+
+function buildPosixPath(currentPath = process.env.PATH || '') {
+  const parts = [];
+  const seen = new Set();
+  const add = (dir) => {
+    const clean = String(dir || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    parts.push(clean);
+  };
+  for (const dir of String(currentPath || '').split(':')) add(dir);
+  add(path.dirname(process.execPath));
+  add('/opt/homebrew/bin');
+  add('/opt/homebrew/sbin');
+  add('/usr/local/bin');
+  add('/usr/local/sbin');
+  add('/usr/bin');
+  add('/bin');
+  add('/usr/sbin');
+  add('/sbin');
+  return parts.join(':');
+}
+
+function findMacLaunchAgentPlist() {
+  if (process.platform !== 'darwin') return null;
+  const plistPath = path.join(os.homedir(), 'Library', 'LaunchAgents', `${DEFAULT_LAUNCHD_LABEL}.plist`);
+  if (!fs.existsSync(plistPath)) return null;
+  // Only manage the LaunchAgent if it targets this HUB_DIR (or HUB_DIR is the default path)
+  if (HUB_DIR === DEFAULT_HUB_DIR) {
+    return { label: DEFAULT_LAUNCHD_LABEL, plistPath };
+  }
+  try {
+    const content = fs.readFileSync(plistPath, 'utf8');
+    if (content.includes(HUB_DIR)) {
+      return { label: DEFAULT_LAUNCHD_LABEL, plistPath };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function tryKickstartMacLaunchAgent(agent) {
+  if (!agent) return false;
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+  const domain = `gui/${uid}`;
+  const target = `${domain}/${agent.label}`;
+  try {
+    execFileSync('launchctl', ['kickstart', '-k', target], { stdio: 'ignore', timeout: 5000 });
+    return true;
+  } catch {
+    // Not loaded yet — try bootstrap then kickstart
+    try {
+      execFileSync('launchctl', ['bootstrap', domain, agent.plistPath], { stdio: 'ignore', timeout: 5000 });
+      try {
+        execFileSync('launchctl', ['kickstart', '-k', target], { stdio: 'ignore', timeout: 5000 });
+      } catch {
+        // RunAtLoad may have already started it
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function resolvePosixNodeCommand() {
+  if (process.env.CINDY_NODE_BIN && fs.existsSync(process.env.CINDY_NODE_BIN)) {
+    return { cmd: process.env.CINDY_NODE_BIN, extraEnv: {} };
+  }
+  const candidates = ['/opt/homebrew/bin/node', '/usr/local/bin/node'];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return { cmd: candidate, extraEnv: {} };
+    }
+  }
+  // Check nvm installations for newest available node binary
+  try {
+    const nvmDir = path.join(os.homedir(), '.nvm', 'versions', 'node');
+    if (fs.existsSync(nvmDir)) {
+      const versions = fs.readdirSync(nvmDir).sort().reverse();
+      for (const ver of versions) {
+        const bin = path.join(nvmDir, ver, 'bin', 'node');
+        if (fs.existsSync(bin)) {
+          return { cmd: bin, extraEnv: {} };
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  // Fall back to current runtime; set ELECTRON_RUN_AS_NODE=1 when hosted inside Electron
+  const extraEnv = process.versions && process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {};
+  return { cmd: process.execPath, extraEnv };
+}
+
+const PIPE_PATH = resolvePipePath(HUB_DIR, process.platform, process.env);
 
 const RESERVED_IDS = new Set([
   '__proto__', 'constructor', 'prototype',
@@ -308,6 +419,7 @@ async function pingDaemon() {
         startedAt: res.startedAt,
         heartbeatAt: res.heartbeatAt,
         version: res.version,
+        platform: res.platform || process.platform,
         hubDir: res.hubDir || HUB_DIR,
         daemonInstalled: true,
       };
@@ -321,6 +433,7 @@ async function pingDaemon() {
     startedAt: null,
     heartbeatAt: null,
     version: null,
+    platform: process.platform,
     hubDir: HUB_DIR,
     daemonInstalled: fs.existsSync(DAEMON_SCRIPT),
   };
@@ -334,40 +447,80 @@ function ensureDaemonRunning() {
       return { ok: true, startedNow: false, daemon: before };
     }
     if (!fs.existsSync(DAEMON_SCRIPT)) {
+      const hint =
+        process.platform === 'darwin'
+          ? `Daemon script not found at ${DAEMON_SCRIPT}. Run daemon/install-mac.sh to deploy.`
+          : `Daemon script not found at ${DAEMON_SCRIPT}`;
       return {
         ok: false,
         startedNow: false,
-        error: `Daemon script not found at ${DAEMON_SCRIPT}`,
+        error: hint,
         daemon: before,
       };
     }
 
     let spawnError = null;
-    try {
-      const cmd = process.platform === 'win32' && fs.existsSync(LAUNCHER_VBS) ? 'wscript.exe' : process.execPath;
-      const args = cmd === 'wscript.exe' ? [LAUNCHER_VBS] : [DAEMON_SCRIPT];
-      const child = spawn(cmd, args, {
-        cwd: HUB_DIR,
-        windowsHide: true,
-        detached: true,
-        stdio: 'ignore',
-      });
-      child.on('error', (err) => {
-        spawnError = err;
-      });
-      child.unref();
-    } catch (err) {
-      return { ok: false, startedNow: false, error: err.message, daemon: before };
+    let launchedViaLaunchd = false;
+    if (process.platform === 'darwin') {
+      const macAgent = findMacLaunchAgentPlist();
+      if (macAgent && tryKickstartMacLaunchAgent(macAgent)) {
+        launchedViaLaunchd = true;
+        for (let i = 0; i < 12; i++) {
+          await sleep(300);
+          const after = await pingDaemon();
+          if (after.running) {
+            return { ok: true, startedNow: true, launchedBy: 'launchd', daemon: after };
+          }
+        }
+      }
     }
 
-    for (let i = 0; i < 16; i++) {
-      await sleep(300);
-      if (spawnError) {
-        return { ok: false, startedNow: false, error: spawnError.message, daemon: before };
+    if (!launchedViaLaunchd) {
+      try {
+        let cmd;
+        let args;
+        let spawnEnv = { ...process.env, CINDY_AUTOMATION_HUB_DIR: HUB_DIR };
+        if (process.platform === 'win32') {
+          cmd = fs.existsSync(LAUNCHER_VBS) ? 'wscript.exe' : process.execPath;
+          args = cmd === 'wscript.exe' ? [LAUNCHER_VBS] : [DAEMON_SCRIPT];
+        } else if (fs.existsSync(LAUNCHER_SH)) {
+          cmd = '/bin/bash';
+          args = [LAUNCHER_SH];
+          spawnEnv.PATH = buildPosixPath(spawnEnv.PATH);
+        } else {
+          const resolved = resolvePosixNodeCommand();
+          cmd = resolved.cmd;
+          args = [DAEMON_SCRIPT];
+          spawnEnv = {
+            ...spawnEnv,
+            ...resolved.extraEnv,
+            PATH: buildPosixPath(spawnEnv.PATH),
+          };
+        }
+        const child = spawn(cmd, args, {
+          cwd: HUB_DIR,
+          windowsHide: true,
+          detached: true,
+          stdio: 'ignore',
+          env: spawnEnv,
+        });
+        child.on('error', (err) => {
+          spawnError = err;
+        });
+        child.unref();
+      } catch (err) {
+        return { ok: false, startedNow: false, error: err.message, daemon: before };
       }
-      const after = await pingDaemon();
-      if (after.running) {
-        return { ok: true, startedNow: true, daemon: after };
+
+      for (let i = 0; i < 16; i++) {
+        await sleep(300);
+        if (spawnError) {
+          return { ok: false, startedNow: false, error: spawnError.message, daemon: before };
+        }
+        const after = await pingDaemon();
+        if (after.running) {
+          return { ok: true, startedNow: true, launchedBy: 'spawn', daemon: after };
+        }
       }
     }
 
@@ -375,7 +528,7 @@ function ensureDaemonRunning() {
     return {
       ok: finalStatus.running,
       startedNow: finalStatus.running,
-      error: finalStatus.running ? null : 'Daemon launch timed out while waiting for IPC pipe.',
+      error: finalStatus.running ? null : 'Daemon launch timed out while waiting for IPC socket/pipe.',
       daemon: finalStatus,
     };
   })().finally(() => {
@@ -393,7 +546,7 @@ async function getOverview() {
   }
 
   const config = readJsonSafe(JOBS_FILE, null);
-  const state = readJsonSafe(STATE_FILE, { jobs: {}, watchedTasks: {}, alerts: [] });
+  const state = readJsonSafe(STATE_FILE, { jobs: {}, watchedTasks: {}, watchedLaunchAgents: {}, alerts: [] });
   const configError = !config ? `无法读取或解析 ${JOBS_FILE}` : null;
 
   const managedJobs = (config && Array.isArray(config.managedJobs) ? config.managedJobs : []).map((job) => {
@@ -422,9 +575,29 @@ async function getOverview() {
     },
   }));
 
+  const watchedLaunchAgents = (config && Array.isArray(config.watchedLaunchAgents) ? config.watchedLaunchAgents : []).map((cfg) => {
+    const key = String(cfg.taskName || cfg.label || '').trim();
+    const display = String(cfg.name || (cfg.taskName ? cfg.label : '') || key).trim();
+    return {
+      ...cfg,
+      taskName: key,
+      label: display,
+      runtime: (state.watchedLaunchAgents && state.watchedLaunchAgents[key]) || {
+        taskName: key,
+        label: display,
+        exists: true,
+        state: 'Unknown',
+        ok: false,
+        stale: true,
+        resultText: '守护器未运行，状态可能过期',
+      },
+    };
+  });
+
   const alerts = Array.isArray(state.alerts) ? state.alerts : [];
   return {
     ok: true,
+    platform: process.platform,
     capturedAt: new Date().toISOString(),
     configError,
     daemon: {
@@ -433,12 +606,15 @@ async function getOverview() {
       startedAt: state.daemon?.startedAt || null,
       heartbeatAt: state.daemon?.heartbeatAt || null,
       version: state.daemon?.version || null,
+      platform: process.platform,
       hubDir: HUB_DIR,
       daemonInstalled: fs.existsSync(DAEMON_SCRIPT),
     },
     settings: (config && config.settings) || {},
     managedJobs,
     watchedWindowsTasks,
+    watchedLaunchAgents,
+    watchedSystemTasks: process.platform === 'darwin' ? watchedLaunchAgents : watchedWindowsTasks,
     alerts,
     unreadAlertCount: alerts.filter((a) => !a.acknowledged).length,
   };
@@ -523,7 +699,8 @@ async function handleRequest(request) {
     case 'hub/ackAlerts':
       return await ipcWithDaemon('ack_alerts', { ids: params.ids });
     case 'hub/refreshWindowsTasks':
-      return await ipcWithDaemon('refresh_windows_tasks', {}, 30000);
+    case 'hub/refreshSystemTasks':
+      return await ipcWithDaemon('refresh_system_tasks', {}, 30000);
     case 'hub/getCleanupConfig':
       return getCleanupConfig();
     case 'hub/saveCleanupConfig':

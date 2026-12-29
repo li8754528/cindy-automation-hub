@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "settings": {
+    "desktopNotifyOnError": true,
+    "watchSystemTasksIntervalSec": 60,
+    "maxLogBytes": 262144,
+    "startupGraceSec": 15
+  },
+  "managedJobs": [
+    {
+      "id": "open-artifact-keepalive",
+      "name": "Open Artifact Shared Page Keepalive",
+      "description": "Poll active Open Artifact shared pages every 30s; distinguish stale endpoints from real errors",
+      "category": "keepalive",
+      "enabled": true,
+      "schedule": {
+        "type": "interval",
+        "intervalSec": 30
+      },
+      "runOnStart": true,
+      "command": "node",
+      "args": [
+        "scripts/run-keepalive.mjs"
+      ],
+      "cwd": "/Users/your-username/Library/Application Support/cindy-automation-hub",
+      "timeoutSec": 45,
+      "quietSuccess": true
+    },
+    {
+      "id": "cindy-repo-sync",
+      "name": "Cindy Repo Auto-Sync",
+      "description": "Safely sync local git repo every 2 hours (fetch first; fast-forward only on clean main)",
+      "category": "repo",
+      "enabled": false,
+      "schedule": {
+        "type": "interval",
+        "intervalSec": 7200
+      },
+      "runOnStart": false,
+      "command": "node",
+      "args": [
+        "scripts/sync-cindy-repo.mjs",
+        "/Users/your-username/path/to/repo",
+        "main",
+        "origin"
+      ],
+      "cwd": "/Users/your-username/Library/Application Support/cindy-automation-hub",
+      "timeoutSec": 600,
+      "quietSuccess": false
+    }
+  ],
+  "watchedLaunchAgents": [
+    {
+      "taskName": "app.cindycn.remote-daemon",
+      "label": "Cindy Remote Daemon",
+      "description": "Monitor native macOS LaunchAgent health and exit status via launchctl",
+      "plistPath": "~/Library/LaunchAgents/app.cindycn.remote-daemon.plist",
+      "domain": "gui",
+      "alertOnError": true
+    }
+  ]
+}

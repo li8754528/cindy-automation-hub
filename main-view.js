@@ -4,6 +4,7 @@
   const pending = new Map();
 
   let locale = 'zh-CN';
+  let currentPlatform = 'win32';
   let currentData = null;
   let currentTab = 'managed';
   let cindyFilter = 'active';
@@ -27,6 +28,7 @@
       addJob: '+ 新增脚本',
       statManaged: '统一托管脚本',
       statWindows: '系统计划任务',
+      statMac: 'macOS 系统任务',
       statCindy: 'Cindy 定时任务',
       statAlerts: '未读告警 / 异常项',
       enabledOf: (a, b) => `${a} / ${b} 已启用`,
@@ -39,10 +41,13 @@
       ackAll: '标为已读',
       tabManaged: '托管脚本',
       tabWindows: '系统计划任务',
+      tabMac: 'macOS 系统任务',
       tabCindy: 'Cindy 定时任务',
       tabAlerts: '告警记录',
       winHint: '保留高权限 / 系统事件触发的原 Windows 计划任务，在此统一监控状态与报错。',
+      macHint: '保留原生 macOS LaunchAgent / LaunchDaemon，通过 launchctl 在此统一监控运行状态与退出码。',
       refreshWin: '立即采集计划任务',
+      refreshMac: '立即采集系统任务',
       cindyHint: '同步展示本机 Cindy 定时任务（脚本模式与 Agent 模式）',
       alertsHint: '所有托管脚本与系统计划任务的历史异常告警',
       chipActive: '运行中',
@@ -88,6 +93,7 @@
       manualOnly: '仅手动执行',
       emptyManaged: '暂无托管脚本，点击右上角「+ 新增脚本」添加。',
       emptyWindows: '未配置受监控的 Windows 计划任务。',
+      emptyMac: '未配置受监控的 macOS LaunchAgent（可在 jobs.json 的 watchedLaunchAgents 中添加）。',
       emptyCindy: '当前筛选下没有 Cindy 定时任务。',
       emptyAlerts: '暂无异常告警记录。',
       modalAddTitle: '新增托管脚本',
@@ -151,6 +157,7 @@
       addJob: '+ Add Script',
       statManaged: 'Managed Scripts',
       statWindows: 'Windows Tasks',
+      statMac: 'macOS LaunchAgents',
       statCindy: 'Cindy Schedules',
       statAlerts: 'Unread / Unhealthy',
       enabledOf: (a, b) => `${a} / ${b} enabled`,
@@ -163,10 +170,13 @@
       ackAll: 'Mark Read',
       tabManaged: 'Managed Scripts',
       tabWindows: 'Windows Tasks',
+      tabMac: 'macOS LaunchAgents',
       tabCindy: 'Cindy Schedules',
       tabAlerts: 'Alert History',
       winHint: 'Elevated and event-driven Windows tasks stay native while monitored here for status and errors.',
+      macHint: 'Native macOS LaunchAgents / LaunchDaemons stay managed by launchd while monitored here via launchctl.',
       refreshWin: 'Poll Windows Tasks',
+      refreshMac: 'Poll LaunchAgents',
       cindyHint: 'Native local Cindy schedules (script mode and agent mode)',
       alertsHint: 'Recent error alerts across managed scripts and Windows tasks',
       chipActive: 'Active',
@@ -212,6 +222,7 @@
       manualOnly: 'Manual only',
       emptyManaged: 'No managed scripts yet. Click "+ Add Script" to create one.',
       emptyWindows: 'No watched Windows tasks configured.',
+      emptyMac: 'No watched macOS LaunchAgents configured (add entries to watchedLaunchAgents in jobs.json).',
       emptyCindy: 'No Cindy schedules match this filter.',
       emptyAlerts: 'No alerts recorded.',
       modalAddTitle: 'Add Managed Script',
@@ -306,8 +317,13 @@
     applyStaticTexts();
   }
 
+  function isMacPlatform() {
+    return currentPlatform === 'darwin';
+  }
+
   function applyStaticTexts() {
     const t = dict();
+    const isMac = isMacPlatform();
     document.documentElement.lang = isZhLocale() ? 'zh-CN' : 'en';
     document.title = t.title;
     $('pageTitle').textContent = t.title;
@@ -317,18 +333,18 @@
     $('btnRefresh').textContent = t.refresh;
     $('btnAddJob').textContent = t.addJob;
     $('lblStatManaged').textContent = t.statManaged;
-    $('lblStatWindows').textContent = t.statWindows;
+    $('lblStatWindows').textContent = isMac ? t.statMac : t.statWindows;
     $('lblStatCindy').textContent = t.statCindy;
     $('lblStatAlerts').textContent = t.statAlerts;
     $('alertBannerTitle').textContent = t.alertBannerTitle;
     $('btnAckAll').textContent = t.ackAll;
     $('btnAckAllTab').textContent = t.ackAll;
     $('tabManaged').textContent = t.tabManaged;
-    $('tabWindows').textContent = t.tabWindows;
+    $('tabWindows').textContent = isMac ? t.tabMac : t.tabWindows;
     $('tabCindy').textContent = t.tabCindy;
     $('tabAlerts').textContent = t.tabAlerts;
-    $('winHint').textContent = t.winHint;
-    $('btnRefreshWin').textContent = t.refreshWin;
+    $('winHint').textContent = isMac ? t.macHint : t.winHint;
+    $('btnRefreshWin').textContent = isMac ? t.refreshMac : t.refreshWin;
     $('cindyHint').textContent = t.cindyHint;
     $('alertsHint').textContent = t.alertsHint;
     $('chipCindyActive').textContent = t.chipActive;
@@ -360,6 +376,13 @@
     $('fJobName').placeholder = t.phJobName;
     $('fJobDesc').placeholder = t.phJobDesc;
     $('fDailyTimes').placeholder = t.phDailyTimes;
+    $('fCommand').placeholder = isMac ? 'node / /bin/zsh / python3' : 'node / powershell.exe / python';
+    $('fArgs').placeholder = isMac
+      ? 'scripts/my-job.mjs\n--flag'
+      : '-NoProfile\n-ExecutionPolicy\nBypass\n-File\nC:\\path\\to\\script.ps1';
+    $('fCwd').placeholder = isMac
+      ? '~/Library/Application Support/cindy-automation-hub'
+      : 'C:\\path\\to\\workdir';
     $('cleanupTitle').textContent = t.cleanupTitle;
     $('cleanupDesc').textContent = t.cleanupDesc;
     $('btnCleanupDryRun').textContent = t.cleanupDryRun;
@@ -454,6 +477,11 @@
 
   function renderAll(data) {
     currentData = data;
+    const detectedPlatform = data.platform || (data.daemon && data.daemon.platform);
+    if (detectedPlatform && detectedPlatform !== currentPlatform) {
+      currentPlatform = detectedPlatform;
+      applyStaticTexts();
+    }
     const t = dict();
 
     const daemonPill = $('daemonPill');
@@ -468,7 +496,11 @@
     $('statManaged').textContent = String(managed.length);
     $('statManagedSub').textContent = t.enabledOf(enabledManaged, managed.length);
 
-    const winTasks = data.watchedWindowsTasks || [];
+    const winTasks = Array.isArray(data.watchedSystemTasks)
+      ? data.watchedSystemTasks
+      : isMacPlatform()
+        ? (data.watchedLaunchAgents || [])
+        : (data.watchedWindowsTasks || []);
     const healthyWin = winTasks.filter((w) => w.runtime && w.runtime.ok === true && !w.runtime.stale).length;
     const unhealthyWin = winTasks.length - healthyWin;
     $('statWindows').textContent = String(winTasks.length);
@@ -657,7 +689,7 @@
     const t = dict();
     const container = $('windowsList');
     if (!tasks.length) {
-      container.innerHTML = `<div class="empty-state">${esc(t.emptyWindows)}</div>`;
+      container.innerHTML = `<div class="empty-state">${esc(isMacPlatform() ? t.emptyMac : t.emptyWindows)}</div>`;
       return;
     }
     container.innerHTML = tasks
@@ -855,7 +887,7 @@
     $('fJobId').disabled = Boolean(job);
     $('fJobName').value = job ? job.name : '';
     $('fJobDesc').value = job ? job.description || '' : '';
-    $('fCommand').value = job ? job.command || '' : 'powershell.exe';
+    $('fCommand').value = job ? job.command || '' : (isMacPlatform() ? 'node' : 'powershell.exe');
     $('fArgs').value = job && Array.isArray(job.args) ? job.args.join('\n') : '';
     $('fCwd').value = job ? job.cwd || '' : '';
     $('fTimeoutSec').value = job ? job.timeoutSec || 180 : 180;

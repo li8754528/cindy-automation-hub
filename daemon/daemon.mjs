@@ -14,16 +14,55 @@ const STATE_FILE = path.join(HUB_DIR, 'state.json');
 const LOCK_FILE = path.join(HUB_DIR, 'daemon.lock');
 const LOGS_DIR = path.join(HUB_DIR, 'logs');
 const DAEMON_LOG = path.join(LOGS_DIR, 'daemon.log');
-const VERSION = '1.1.2';
+const VERSION = '1.2.0';
 const DEFAULT_STARTUP_GRACE_SEC = 15;
 const STARTUP_STAGGER_MS = 2000;
 
-const HUB_HASH = crypto.createHash('sha256').update(HUB_DIR.toLowerCase()).digest('hex').slice(0, 12);
-const PIPE_PATH =
-  process.env.CINDY_AUTOMATION_HUB_PIPE ||
-  (process.platform === 'win32'
-    ? `\\\\.\\pipe\\cindy-automation-hub-${HUB_HASH}`
-    : path.join(HUB_DIR, 'daemon.sock'));
+export function resolvePipePath(hubDir = HUB_DIR, platform = process.platform, env = process.env) {
+  if (env && env.CINDY_AUTOMATION_HUB_PIPE) {
+    return env.CINDY_AUTOMATION_HUB_PIPE;
+  }
+  const resolved = path.resolve(hubDir);
+  const hash = crypto.createHash('sha256').update(resolved.toLowerCase()).digest('hex').slice(0, 12);
+  if (platform === 'win32') {
+    return `\\\\.\\pipe\\cindy-automation-hub-${hash}`;
+  }
+  const localSock = path.join(resolved, 'daemon.sock');
+  // macOS sockaddr_un.sun_path limit is 104 bytes (103 + NUL)
+  if (Buffer.byteLength(localSock, 'utf8') <= 96) {
+    return localSock;
+  }
+  const tmpSock = path.join(os.tmpdir(), `cindy-hub-${hash}.sock`);
+  if (Buffer.byteLength(tmpSock, 'utf8') <= 96) {
+    return tmpSock;
+  }
+  return `/tmp/cindy-hub-${hash}.sock`;
+}
+
+export function buildPosixPath(currentPath = process.env.PATH || '', extraDirs = []) {
+  const parts = [];
+  const seen = new Set();
+  const add = (dir) => {
+    const clean = String(dir || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    parts.push(clean);
+  };
+  for (const dir of String(currentPath || '').split(':')) add(dir);
+  for (const dir of extraDirs) add(dir);
+  add(path.dirname(process.execPath));
+  add('/opt/homebrew/bin');
+  add('/opt/homebrew/sbin');
+  add('/usr/local/bin');
+  add('/usr/local/sbin');
+  add('/usr/bin');
+  add('/bin');
+  add('/usr/sbin');
+  add('/sbin');
+  return parts.join(':');
+}
+
+const PIPE_PATH = resolvePipePath(HUB_DIR, process.platform, process.env);
 
 const RESERVED_IDS = new Set([
   '__proto__',
@@ -248,11 +287,36 @@ export function validateConfig(parsed) {
     }
   }
 
+  const watchedLaunchAgents = [];
+  const seenLaunchLabels = new Set();
+  if (Array.isArray(parsed.watchedLaunchAgents)) {
+    for (const w of parsed.watchedLaunchAgents) {
+      if (!w || typeof w !== 'object') continue;
+      const serviceLabel = String(w.taskName || w.label || '').trim();
+      if (!serviceLabel || !/^[A-Za-z0-9._@-]{1,200}$/.test(serviceLabel)) continue;
+      if (seenLaunchLabels.has(serviceLabel)) continue;
+      seenLaunchLabels.add(serviceLabel);
+      const displayLabel = String(w.name || (w.taskName ? w.label : '') || serviceLabel).trim();
+      const domain = w.domain === 'system' ? 'system' : 'gui';
+      const rawPlist = String(w.plistPath || '').trim();
+      watchedLaunchAgents.push({
+        taskName: serviceLabel,
+        label: displayLabel,
+        description: String(w.description || '').trim(),
+        plistPath: rawPlist,
+        scriptPath: String(w.scriptPath || '').trim(),
+        domain,
+        alertOnError: w.alertOnError !== false,
+      });
+    }
+  }
+
   return {
     version: parsed.version || 1,
     settings: parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {},
     managedJobs,
     watchedWindowsTasks,
+    watchedLaunchAgents,
   };
 }
 
@@ -270,6 +334,279 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($template)
 $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Windows PowerShell')
 $notifier.Show($toast)
 `;
+
+// Static AppleScript: reads title & body exclusively from argv (zero string interpolation!)
+const STATIC_MAC_NOTIFY_AS = [
+  'on run argv',
+  '  set t to item 1 of argv',
+  '  set b to item 2 of argv',
+  '  display notification b with title t',
+  'end run',
+].join('\n');
+
+function sendMacNotification(title, body) {
+  if (process.platform !== 'darwin') return;
+  const cleanTitle = String(title || '自动化管家').replace(/[\x00-\x1f]/g, ' ').slice(0, 80);
+  const cleanBody = String(body || '').replace(/[\x00-\x1f]/g, ' ').slice(0, 200);
+  try {
+    const child = spawn(
+      'osascript',
+      ['-e', STATIC_MAC_NOTIFY_AS, '--', cleanTitle, cleanBody],
+      {
+        stdio: ['ignore', 'ignore', 'pipe'],
+      }
+    );
+    let errBuf = '';
+    child.stderr?.on('data', (c) => { errBuf = (errBuf + c.toString('utf8')).slice(-500); });
+    child.on('error', (err) => {
+      logDaemon(`macOS notification spawn error: ${err.message}`);
+    });
+    child.on('close', (code) => {
+      if (code !== 0) {
+        logDaemon(`macOS notification exited with code ${code}: ${errBuf.trim() || 'no stderr'}`);
+      }
+    });
+  } catch (err) {
+    logDaemon(`macOS notification exception: ${err.message}`);
+  }
+}
+
+function sendDesktopNotification(title, body) {
+  if (process.platform === 'win32') {
+    sendWindowsToast(title, body);
+  } else if (process.platform === 'darwin') {
+    sendMacNotification(title, body);
+  }
+}
+
+function expandHomePath(p) {
+  const s = String(p || '').trim();
+  if (!s) return '';
+  if (s === '~') return os.homedir();
+  if (s.startsWith('~/') || s.startsWith('~\\')) {
+    return path.join(os.homedir(), s.slice(2));
+  }
+  return s;
+}
+
+export function parseLaunchctlPrint(stdout) {
+  const text = String(stdout || '');
+  if (!text.trim()) return { exists: false };
+
+  const grab = (re) => {
+    const m = re.exec(text);
+    return m ? m[1].trim() : null;
+  };
+
+  const state = grab(/^\s*(?:job )?state\s*=\s*(.+)$/m) || 'unknown';
+  const type = grab(/^\s*type\s*=\s*(.+)$/m) || 'LaunchAgent';
+  const plistPath = grab(/^\s*path\s*=\s*(.+)$/m);
+  const program = grab(/^\s*program\s*=\s*(.+)$/m);
+  const pidRaw = grab(/^\s*pid\s*=\s*(\d+)\s*$/m);
+  const runsRaw = grab(/^\s*runs\s*=\s*(\d+)\s*$/m);
+  const lastExitRaw = grab(/^\s*last exit code\s*=\s*(.+)$/m);
+  const properties = grab(/^\s*properties\s*=\s*(.+)$/m) || '';
+
+  let lastExitCode = null;
+  if (lastExitRaw && !/never exited/i.test(lastExitRaw)) {
+    const numMatch = /^(-?\d+)/.exec(lastExitRaw);
+    if (numMatch) {
+      lastExitCode = Number(numMatch[1]);
+    }
+  }
+
+  return {
+    exists: true,
+    state,
+    type,
+    path: plistPath,
+    program,
+    pid: pidRaw ? Number(pidRaw) : null,
+    runs: runsRaw ? Number(runsRaw) : 0,
+    lastExitCode,
+    lastExitRaw,
+    properties,
+  };
+}
+
+export function formatLaunchdTriggers(plistObj) {
+  if (!plistObj || typeof plistObj !== 'object') return '';
+  const parts = [];
+  if (plistObj.KeepAlive) parts.push('KeepAlive');
+  if (plistObj.RunAtLoad) parts.push('RunAtLoad');
+  if (Number.isFinite(Number(plistObj.StartInterval)) && Number(plistObj.StartInterval) > 0) {
+    const sec = Number(plistObj.StartInterval);
+    if (sec % 3600 === 0) parts.push(`Every ${sec / 3600}h`);
+    else if (sec % 60 === 0) parts.push(`Every ${sec / 60}m`);
+    else parts.push(`Every ${sec}s`);
+  }
+  const cal = plistObj.StartCalendarInterval;
+  if (cal) {
+    const entries = Array.isArray(cal) ? cal : [cal];
+    const fmt = entries.slice(0, 4).map((e) => {
+      if (!e || typeof e !== 'object') return '';
+      const hh = e.Hour !== undefined ? String(e.Hour).padStart(2, '0') : '*';
+      const mm = e.Minute !== undefined ? String(e.Minute).padStart(2, '0') : '00';
+      const wd = e.Weekday !== undefined ? `W${e.Weekday} ` : '';
+      return `${wd}${hh}:${mm}`;
+    }).filter(Boolean);
+    if (fmt.length > 0) parts.push(`Calendar(${fmt.join(', ')})`);
+  }
+  if (Array.isArray(plistObj.WatchPaths) && plistObj.WatchPaths.length > 0) {
+    parts.push('WatchPaths');
+  }
+  if (Array.isArray(plistObj.QueueDirectories) && plistObj.QueueDirectories.length > 0) {
+    parts.push('QueueDirectories');
+  }
+  return parts.join(' / ');
+}
+
+export function translateLaunchdResult(info) {
+  if (!info || !info.exists) {
+    return { ok: false, status: 'missing', text: '未在 launchd 中加载' };
+  }
+  const stateLower = String(info.state || '').toLowerCase();
+  if (stateLower === 'running') {
+    return {
+      ok: true,
+      status: 'running',
+      text: info.pid ? `运行中 (PID ${info.pid})` : '运行中',
+    };
+  }
+  if (info.lastExitCode === null || info.lastExitCode === undefined) {
+    return { ok: true, status: 'idle', text: '已加载 / 尚未退出' };
+  }
+  if (info.lastExitCode === 0) {
+    return { ok: true, status: 'ok', text: '成功 (0)' };
+  }
+  return {
+    ok: false,
+    status: 'error',
+    text: `异常退出 (${info.lastExitRaw || info.lastExitCode})`,
+  };
+}
+
+function execFileSimple(cmd, args, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const child = spawn(cmd, args, {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      killProcessTree(child.pid);
+      reject(new Error(`${cmd} timed out (${Math.round(timeoutMs / 1000)}s)`));
+    }, timeoutMs);
+    child.stdout?.on('data', (c) => { stdout += c.toString('utf8'); });
+    child.stderr?.on('data', (c) => { stderr += c.toString('utf8'); });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+async function readPlistJson(plistPath) {
+  if (!plistPath || !fs.existsSync(plistPath)) return null;
+  try {
+    const res = await execFileSimple('plutil', ['-convert', 'json', '-o', '-', plistPath], 4000);
+    if (res.code !== 0 || !res.stdout.trim()) return null;
+    return JSON.parse(res.stdout);
+  } catch {
+    return null;
+  }
+}
+
+function probeUnixSocketAlive(sockPath, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection(sockPath);
+    let buf = '';
+    let settled = false;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket.destroy(); } catch {}
+      resolve(result);
+    };
+    const timer = setTimeout(() => done({ alive: false, code: 'TIMEOUT' }), timeoutMs);
+    socket.setEncoding('utf8');
+    socket.on('connect', () => {
+      try {
+        socket.write(JSON.stringify({ id: 'probe', action: 'ping', params: {} }) + '\n');
+      } catch {
+        done({ alive: true });
+      }
+    });
+    socket.on('data', (chunk) => {
+      buf += chunk;
+      const idx = buf.indexOf('\n');
+      if (idx >= 0) {
+        try {
+          const msg = JSON.parse(buf.slice(0, idx).trim());
+          done({ alive: Boolean(msg && msg.ok) });
+        } catch {
+          done({ alive: true });
+        }
+      }
+    });
+    socket.on('error', (err) => {
+      done({ alive: false, code: err && err.code ? err.code : 'ERROR' });
+    });
+    socket.on('end', () => {
+      done({ alive: false, code: 'EOF' });
+    });
+  });
+}
+
+async function withSocketInitLock(lockPath, fn) {
+  const deadline = Date.now() + 5000;
+  let fd = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8');
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+      // Check if existing init lock is stale (dead PID or older than 15s)
+      let stale = false;
+      try {
+        const st = fs.statSync(lockPath);
+        const content = readJsonSafe(lockPath, null);
+        if (Date.now() - st.mtimeMs > 15000) stale = true;
+        else if (content && Number.isInteger(content.pid) && !isPidAlive(content.pid)) stale = true;
+      } catch {
+        stale = true;
+      }
+      if (stale) {
+        try { fs.unlinkSync(lockPath); } catch {}
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for socket init lock: ${lockPath}`);
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(lockPath); } catch {}
+  }
+}
 
 function sendWindowsToast(title, body) {
   if (process.platform !== 'win32') return;
@@ -476,13 +813,14 @@ class AutomationDaemon {
     this.startedAtMs = Date.now();
     this.startedAt = new Date(this.startedAtMs).toISOString();
     this.configMtimeMs = 0;
-    this.config = { version: 1, settings: {}, managedJobs: [], watchedWindowsTasks: [] };
+    this.config = { version: 1, settings: {}, managedJobs: [], watchedWindowsTasks: [], watchedLaunchAgents: [] };
     this.prevJobSignatures = new Map();
     this.runningJobs = new Map(); // jobId -> { child, cancelled, timedOut, slotKey, settled }
     this.state = this.loadInitialState();
     this.lastWinTaskPollMs = 0;
     this.pollingWinTasks = false;
     this.ipcServer = null;
+    this.ownedUnixSocket = false;
     this.shuttingDown = false;
     this.lastConfigErrorKey = null;
     this.lastWinPollErrorAlertAt = 0;
@@ -498,12 +836,14 @@ class AutomationDaemon {
         startedAt: this.startedAt,
         heartbeatAt: nowIso(),
         version: VERSION,
+        platform: process.platform,
         host: os.hostname(),
         hubDir: HUB_DIR,
         configPath: JOBS_FILE,
       },
       jobs: prev && prev.jobs && typeof prev.jobs === 'object' ? prev.jobs : {},
       watchedTasks: prev && prev.watchedTasks && typeof prev.watchedTasks === 'object' ? prev.watchedTasks : {},
+      watchedLaunchAgents: prev && prev.watchedLaunchAgents && typeof prev.watchedLaunchAgents === 'object' ? prev.watchedLaunchAgents : {},
       alerts: Array.isArray(prev && prev.alerts) ? prev.alerts.slice(0, 50) : [],
     };
     for (const id of Object.keys(base.jobs)) {
@@ -533,7 +873,9 @@ class AutomationDaemon {
       this.configMtimeMs = mtimeMs;
       this.lastConfigErrorKey = null;
       this.syncJobStatesWithConfig();
-      logDaemon(`Loaded jobs.json (${validated.managedJobs.length} managed jobs, ${validated.watchedWindowsTasks.length} watched Windows tasks).`);
+      logDaemon(
+        `Loaded jobs.json (${validated.managedJobs.length} managed jobs, ${validated.watchedWindowsTasks.length} watched Windows tasks, ${validated.watchedLaunchAgents.length} watched LaunchAgents).`
+      );
       return { ok: true, changed: true };
     } catch (err) {
       const errKey = `${mtimeMs}:${err.message}`;
@@ -611,6 +953,7 @@ class AutomationDaemon {
       startedAt: this.startedAt,
       heartbeatAt: nowIso(),
       version: VERSION,
+      platform: process.platform,
       host: os.hostname(),
       hubDir: HUB_DIR,
       configPath: JOBS_FILE,
@@ -649,8 +992,12 @@ class AutomationDaemon {
     if (this.state.alerts.length > 50) {
       this.state.alerts = this.state.alerts.slice(0, 50);
     }
-    if (this.config.settings?.windowsToastOnError !== false) {
-      sendWindowsToast(`自动化报错 · ${jobName}`, alert.message);
+    const notifyEnabled =
+      this.config.settings?.desktopNotifyOnError !== undefined
+        ? Boolean(this.config.settings.desktopNotifyOnError)
+        : this.config.settings?.windowsToastOnError !== false;
+    if (notifyEnabled) {
+      sendDesktopNotification(`自动化报错 · ${jobName}`, alert.message);
     }
     this.persistState();
   }
@@ -716,17 +1063,22 @@ class AutomationDaemon {
     };
 
     const cwd = job.cwd && fs.existsSync(job.cwd) ? job.cwd : HUB_DIR;
+    const baseEnv = {
+      ...process.env,
+      CINDY_JOB_TIMEOUT_SEC: String(job.timeoutSec),
+      ...(job.env || {}),
+    };
+    if (process.platform !== 'win32') {
+      baseEnv.PATH = buildPosixPath(baseEnv.PATH);
+    }
     let child;
     try {
       child = spawn(job.command, Array.isArray(job.args) ? job.args : [], {
         cwd,
         windowsHide: true,
+        detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          CINDY_JOB_TIMEOUT_SEC: String(job.timeoutSec),
-          ...(job.env || {}),
-        },
+        env: baseEnv,
       });
     } catch (spawnErr) {
       const msg = `启动失败: ${spawnErr.message}`;
@@ -899,10 +1251,172 @@ class AutomationDaemon {
     this.persistState();
   }
 
+  pollSystemTasks(force = false) {
+    if (process.platform === 'win32') {
+      return this.pollWindowsTasks(force);
+    }
+    if (process.platform === 'darwin') {
+      return this.pollMacLaunchAgents(force);
+    }
+    return Promise.resolve({ ok: true, skipped: true });
+  }
+
+  async pollMacLaunchAgents(force = false) {
+    if (process.platform !== 'darwin') return { ok: true, skipped: true };
+    if (this.pollingWinTasks) return { ok: false, code: 'BUSY', message: '正在采集中' };
+    const intervalMs =
+      Math.max(
+        15,
+        Number(this.config.settings?.watchSystemTasksIntervalSec ?? this.config.settings?.watchWindowsTasksIntervalSec) || 60
+      ) * 1000;
+    if (!force && Date.now() - this.lastWinTaskPollMs < intervalMs) {
+      return { ok: true, skipped: true };
+    }
+
+    const list = this.config.watchedLaunchAgents || [];
+    if (list.length === 0) return { ok: true, count: 0 };
+
+    this.pollingWinTasks = true;
+    this.lastWinTaskPollMs = Date.now();
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+
+    try {
+      const polledAt = nowIso();
+      for (const cfg of list) {
+        const domainTarget = cfg.domain === 'system' ? `system/${cfg.taskName}` : `gui/${uid}/${cfg.taskName}`;
+        const prev = this.state.watchedLaunchAgents[cfg.taskName] || null;
+        let info = { exists: false };
+
+        try {
+          const res = await execFileSimple('launchctl', ['print', domainTarget], 8000);
+          if (res.code === 0) {
+            info = parseLaunchctlPrint(res.stdout);
+          } else {
+            info = { exists: false };
+          }
+        } catch (err) {
+          this.state.watchedLaunchAgents[cfg.taskName] = {
+            ...(prev || {}),
+            taskName: cfg.taskName,
+            label: cfg.label || cfg.taskName,
+            description: cfg.description || '',
+            plistPath: cfg.plistPath || '',
+            scriptPath: cfg.scriptPath || '',
+            domain: cfg.domain || 'gui',
+            exists: true,
+            state: 'Unknown',
+            ok: false,
+            stale: true,
+            pollError: err.message,
+            resultText: `采集失败：${err.message}`,
+            polledAt,
+          };
+          continue;
+        }
+
+        const resolvedPlist =
+          info.path ||
+          expandHomePath(cfg.plistPath) ||
+          (cfg.domain === 'system'
+            ? path.join('/Library/LaunchDaemons', `${cfg.taskName}.plist`)
+            : path.join(os.homedir(), 'Library', 'LaunchAgents', `${cfg.taskName}.plist`));
+        const plistObj = await readPlistJson(resolvedPlist);
+        const triggers = formatLaunchdTriggers(plistObj) || (info.properties ? info.properties : '-');
+        const scriptFromPlist =
+          Array.isArray(plistObj?.ProgramArguments) && plistObj.ProgramArguments.length > 0
+            ? plistObj.ProgramArguments.join(' ')
+            : (plistObj?.Program || info.program || '');
+
+        if (!info.exists) {
+          const plistExists = Boolean(resolvedPlist && fs.existsSync(resolvedPlist));
+          const missingRec = {
+            taskName: cfg.taskName,
+            label: cfg.label || cfg.taskName,
+            description: cfg.description || '',
+            plistPath: resolvedPlist,
+            scriptPath: cfg.scriptPath || scriptFromPlist,
+            domain: cfg.domain || 'gui',
+            exists: false,
+            state: plistExists ? 'Unloaded' : 'Missing',
+            runLevel: cfg.domain === 'system' ? 'LaunchDaemon (system)' : `LaunchAgent (gui/${uid})`,
+            userId: cfg.domain === 'system' ? 'root' : os.userInfo().username,
+            triggers,
+            ok: false,
+            stale: false,
+            resultText: plistExists ? 'plist 存在但未加载到 launchd' : '未在 launchd 中找到该任务',
+            polledAt,
+          };
+          this.state.watchedLaunchAgents[cfg.taskName] = missingRec;
+          if (cfg.alertOnError !== false && (!prev || prev.exists !== false)) {
+            this.pushAlert({
+              jobId: `mac:${cfg.taskName}`,
+              jobName: missingRec.label,
+              source: 'launchd-task',
+              severity: 'error',
+              message: `监控中的 macOS 系统任务 ${cfg.taskName} 未加载或不存在`,
+            });
+          }
+          continue;
+        }
+
+        const resInfo = translateLaunchdResult(info);
+        const statusKey = `${info.state}:${info.lastExitCode}:${info.runs}`;
+        const prevAlertedKey = prev ? prev.lastAlertedStatusKey || null : null;
+        const shouldAlert =
+          cfg.alertOnError !== false &&
+          !resInfo.ok &&
+          statusKey !== prevAlertedKey;
+
+        const nextRec = {
+          taskName: cfg.taskName,
+          label: cfg.label || cfg.taskName,
+          description: cfg.description || '',
+          plistPath: resolvedPlist,
+          scriptPath: cfg.scriptPath || scriptFromPlist,
+          domain: cfg.domain || 'gui',
+          exists: true,
+          state: info.state,
+          pid: info.pid,
+          runs: info.runs,
+          runLevel: `${info.type || 'LaunchAgent'} (${cfg.domain === 'system' ? 'system' : `gui/${uid}`})`,
+          userId: cfg.domain === 'system' ? 'root' : os.userInfo().username,
+          triggers,
+          lastRunAt: null,
+          nextRunAt: null,
+          lastTaskResult: info.lastExitCode,
+          ok: resInfo.ok,
+          stale: false,
+          resultText: resInfo.text,
+          lastAlertedStatusKey: shouldAlert ? statusKey : (resInfo.ok ? null : prevAlertedKey),
+          polledAt,
+        };
+        this.state.watchedLaunchAgents[cfg.taskName] = nextRec;
+
+        if (shouldAlert) {
+          this.pushAlert({
+            jobId: `mac:${cfg.taskName}`,
+            jobName: nextRec.label,
+            source: 'launchd-task',
+            severity: 'error',
+            message: `macOS 系统任务 ${cfg.taskName} 状态异常：${nextRec.resultText}`,
+          });
+        }
+      }
+      this.persistState();
+      return { ok: true, count: list.length };
+    } finally {
+      this.pollingWinTasks = false;
+    }
+  }
+
   pollWindowsTasks(force = false) {
     if (process.platform !== 'win32') return Promise.resolve({ ok: true, skipped: true });
     if (this.pollingWinTasks) return Promise.resolve({ ok: false, code: 'BUSY', message: '正在采集中' });
-    const intervalMs = Math.max(15, Number(this.config.settings?.watchWindowsTasksIntervalSec) || 60) * 1000;
+    const intervalMs =
+      Math.max(
+        15,
+        Number(this.config.settings?.watchSystemTasksIntervalSec ?? this.config.settings?.watchWindowsTasksIntervalSec) || 60
+      ) * 1000;
     if (!force && Date.now() - this.lastWinTaskPollMs < intervalMs) {
       return Promise.resolve({ ok: true, skipped: true });
     }
@@ -1107,11 +1621,37 @@ class AutomationDaemon {
           startedAt: this.startedAt,
           heartbeatAt: nowIso(),
           version: VERSION,
+          platform: process.platform,
           hubDir: HUB_DIR,
         };
-      case 'overview':
+      case 'overview': {
+        const winTasks = this.config.watchedWindowsTasks.map((w) => ({
+          ...w,
+          runtime: this.state.watchedTasks[w.taskName] || {
+            taskName: w.taskName,
+            label: w.label,
+            exists: true,
+            state: 'Pending',
+            ok: true,
+            stale: false,
+            resultText: '等待首次采集',
+          },
+        }));
+        const macTasks = this.config.watchedLaunchAgents.map((w) => ({
+          ...w,
+          runtime: this.state.watchedLaunchAgents[w.taskName] || {
+            taskName: w.taskName,
+            label: w.label,
+            exists: true,
+            state: 'Pending',
+            ok: true,
+            stale: false,
+            resultText: '等待首次采集',
+          },
+        }));
         return {
           ok: true,
+          platform: process.platform,
           capturedAt: nowIso(),
           daemon: {
             running: true,
@@ -1119,6 +1659,7 @@ class AutomationDaemon {
             startedAt: this.startedAt,
             heartbeatAt: nowIso(),
             version: VERSION,
+            platform: process.platform,
             hubDir: HUB_DIR,
             daemonInstalled: true,
           },
@@ -1127,21 +1668,13 @@ class AutomationDaemon {
             ...sanitizeJobForDto(j),
             runtime: this.state.jobs[j.id] || null,
           })),
-          watchedWindowsTasks: this.config.watchedWindowsTasks.map((w) => ({
-            ...w,
-            runtime: this.state.watchedTasks[w.taskName] || {
-              taskName: w.taskName,
-              label: w.label,
-              exists: true,
-              state: 'Pending',
-              ok: true,
-              stale: false,
-              resultText: '等待首次采集',
-            },
-          })),
+          watchedWindowsTasks: winTasks,
+          watchedLaunchAgents: macTasks,
+          watchedSystemTasks: process.platform === 'darwin' ? macTasks : winTasks,
           alerts: this.state.alerts,
           unreadAlertCount: this.state.alerts.filter((a) => !a.acknowledged).length,
         };
+      }
       case 'run_now': {
         this.loadConfig(false);
         const job = this.config.managedJobs.find((j) => j.id === params.jobId);
@@ -1240,7 +1773,8 @@ class AutomationDaemon {
         };
       }
       case 'refresh_windows_tasks':
-        return await this.pollWindowsTasks(true);
+      case 'refresh_system_tasks':
+        return await this.pollSystemTasks(true);
       case 'reload':
         return this.loadConfig(true);
       default:
@@ -1249,8 +1783,8 @@ class AutomationDaemon {
   }
 
   startIpcServer() {
-    return new Promise((resolve, reject) => {
-      const server = net.createServer((socket) => {
+    const createServerInstance = () =>
+      net.createServer((socket) => {
         let buf = '';
         socket.setEncoding('utf8');
         socket.setTimeout(IPC_SOCKET_IDLE_MS, () => {
@@ -1294,18 +1828,75 @@ class AutomationDaemon {
         socket.on('error', () => {});
       });
 
-      server.on('error', (err) => {
-        if (err && err.code === 'EADDRINUSE') {
-          logDaemon(`Exclusive pipe ${PIPE_PATH} already owned by another daemon instance; exiting cleanly.`);
-          process.exit(0);
-        }
-        reject(err);
+    if (process.platform === 'win32') {
+      return new Promise((resolve, reject) => {
+        const server = createServerInstance();
+        server.on('error', (err) => {
+          if (err && err.code === 'EADDRINUSE') {
+            logDaemon(`Exclusive pipe ${PIPE_PATH} already owned by another daemon instance; exiting cleanly.`);
+            process.exit(0);
+          }
+          reject(err);
+        });
+        server.listen({ path: PIPE_PATH, exclusive: true }, () => {
+          this.ipcServer = server;
+          resolve();
+        });
       });
+    }
 
-      server.listen({ path: PIPE_PATH, exclusive: true }, () => {
-        this.ipcServer = server;
-        resolve();
+    // POSIX (macOS / Linux): guard socket probe + stale unlink + bind with an atomic init lock
+    const initLockPath = `${PIPE_PATH}.initlock`;
+    fs.mkdirSync(path.dirname(PIPE_PATH), { recursive: true });
+    return withSocketInitLock(initLockPath, async () => {
+      let stat = null;
+      try {
+        stat = fs.lstatSync(PIPE_PATH);
+      } catch {
+        stat = null;
+      }
+      if (stat) {
+        if (!stat.isSocket()) {
+          throw new Error(`IPC path exists and is not a Unix domain socket: ${PIPE_PATH}`);
+        }
+        const probe = await probeUnixSocketAlive(PIPE_PATH, 1500);
+        if (probe.alive) {
+          logDaemon(`Unix socket ${PIPE_PATH} already owned by another live daemon instance; exiting cleanly.`);
+          return { alreadyRunning: true };
+        }
+        try {
+          fs.unlinkSync(PIPE_PATH);
+          logDaemon(`Removed stale Unix socket ${PIPE_PATH} (probe=${probe.code || 'dead'}).`);
+        } catch (unlinkErr) {
+          if (unlinkErr && unlinkErr.code !== 'ENOENT') throw unlinkErr;
+        }
+      }
+
+      return await new Promise((resolve, reject) => {
+        const server = createServerInstance();
+        server.on('error', (err) => {
+          if (err && err.code === 'EADDRINUSE') {
+            logDaemon(`Unix socket ${PIPE_PATH} already in use; exiting cleanly.`);
+            resolve({ alreadyRunning: true });
+            return;
+          }
+          reject(err);
+        });
+        server.listen(PIPE_PATH, () => {
+          try {
+            fs.chmodSync(PIPE_PATH, 0o600);
+          } catch {
+            // best-effort permission tightening
+          }
+          this.ipcServer = server;
+          this.ownedUnixSocket = true;
+          resolve({ alreadyRunning: false });
+        });
       });
+    }).then((res) => {
+      if (res && res.alreadyRunning) {
+        process.exit(0);
+      }
     });
   }
 
@@ -1387,7 +1978,7 @@ class AutomationDaemon {
       }
     }
 
-    this.pollWindowsTasks(false);
+    this.pollSystemTasks(false);
     this.persistState();
   }
 
@@ -1400,17 +1991,27 @@ class AutomationDaemon {
     } catch {
       // ignore
     }
+    if (this.ownedUnixSocket && process.platform !== 'win32') {
+      try {
+        const st = fs.lstatSync(PIPE_PATH);
+        if (st.isSocket()) {
+          fs.unlinkSync(PIPE_PATH);
+        }
+      } catch {
+        // ignore
+      }
+    }
   }
 
   async start() {
-    // OS-level exclusive Named Pipe guarantees single instance without race windows
+    // OS-level exclusive Named Pipe (Windows) or locked Unix socket (macOS/Linux) guarantees single instance
     await this.startIpcServer();
     this.loadConfig(true);
     this.applyStartupGraceSchedule();
     this.persistState();
-    logDaemon(`Automation Hub daemon v${VERSION} started (pid=${process.pid}, pipe=${PIPE_PATH}).`);
+    logDaemon(`Automation Hub daemon v${VERSION} started (pid=${process.pid}, platform=${process.platform}, pipe=${PIPE_PATH}).`);
 
-    this.pollWindowsTasks(true);
+    this.pollSystemTasks(true);
     this.tick();
 
     setInterval(() => {
@@ -1438,7 +2039,19 @@ class AutomationDaemon {
   }
 }
 
-const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+function normalizePathForCompare(p) {
+  let resolved = path.resolve(p);
+  try {
+    resolved = fs.realpathSync.native(resolved);
+  } catch {
+    // ignore if path cannot be realpathed
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  normalizePathForCompare(process.argv[1]) === normalizePathForCompare(fileURLToPath(import.meta.url));
 if (isDirectRun) {
   new AutomationDaemon().start().catch((err) => {
     logDaemon(`Fatal daemon startup error: ${err.stack || err.message}`);

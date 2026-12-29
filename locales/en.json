@@ -1,6 +1,6 @@
 {
   "name": "Automation Hub",
-  "description": "Manage local automation scripts, Cindy repo auto-sync, Windows scheduled tasks, and Cindy schedules in one dashboard with error alerts.",
+  "description": "Manage local automation scripts, Cindy repo auto-sync, system tasks (Windows Task Scheduler / macOS launchd), and Cindy schedules in one dashboard with error alerts.",
   "whenToUse": "When the user wants to inspect local automation scripts, sync the Cindy repo, check script errors, manage schedules, or check the background automation daemon.",
   "mainView": {
     "title": "Automation Hub"
@@ -10,7 +10,7 @@
   },
   "tools": {
     "get_automation_overview": {
-      "description": "Read the unified automation dashboard snapshot, including daemon health, managed local scripts, watched Windows scheduled tasks, unread error alerts, and local Cindy schedules (custom env secrets are omitted)."
+      "description": "Read the unified automation dashboard snapshot, including daemon health, managed local scripts, watched system tasks (Windows scheduled tasks / macOS LaunchAgents), unread error alerts, and local Cindy schedules (custom env secrets are omitted)."
     },
     "ensure_daemon_running": {
       "description": "Check whether the local Automation Hub background daemon is running and start it automatically if stopped."

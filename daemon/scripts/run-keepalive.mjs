@@ -8,15 +8,18 @@ import { fileURLToPath } from 'node:url';
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_HOME_ROOT = path.join(os.homedir(), '.cindy-open-artifact');
-const DEFAULT_STATE_FILE = path.join(
-  os.homedir(),
-  'Documents',
-  'cindy',
-  'local-pc',
-  'automation-hub',
-  'logs',
-  'keepalive-health.json'
-);
+const DEFAULT_STATE_FILE =
+  process.platform === 'darwin'
+    ? path.join(os.homedir(), 'Library', 'Application Support', 'cindy-automation-hub', 'logs', 'keepalive-health.json')
+    : path.join(
+        os.homedir(),
+        'Documents',
+        'cindy',
+        'local-pc',
+        'automation-hub',
+        'logs',
+        'keepalive-health.json'
+      );
 
 export const MAX_START_SKEW_MS = 10_000;
 
