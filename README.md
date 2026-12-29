@@ -7,9 +7,10 @@ A local Cindy plugin + unified Windows background scheduler to manage and monito
 - **Unified Local Script Daemon (`daemon/`)**
   - Single-instance background daemon enforced by a Windows OS-level exclusive Named Pipe (`exclusive: true`) + full-duplex local IPC.
   - Supports `interval`, `daily` (with monotonic slot watermark & configurable catch-up window), and `manual` triggers.
-  - Config validation with last-known-good backup (`jobs.json.bak`), rolling logs (256 KB cap), process-tree timeout termination, stuck-process isolation, and Windows Toast error fallback.
+  - Config validation with last-known-good backup (`jobs.json.bak`), rolling logs (256 KB cap), configurable startup grace & stagger (`settings.startupGraceSec`, default 15s), `\r`/ANSI-safe summary extraction, `CINDY_JOB_TIMEOUT_SEC` propagation, process-tree timeout termination, stuck-process isolation, and Windows Toast error fallback.
 - **Safe Git Repository Auto-Sync (`daemon/scripts/sync-cindy-repo.mjs`)**
-  - Runs `git fetch --prune` first, inspects working tree (`status --porcelain=v1 --untracked-files=all`) and 10 Git busy/in-progress markers (`index.lock`, `MERGE_HEAD`, `REBASE_HEAD`, `sequencer`, etc.), verifies `symbolic-ref` & `HEAD` immediately before merge, and fast-forwards with `--ff-only --no-autostash --no-overwrite-ignore`.
+  - Runs `git fetch --prune --no-progress` first with bounded backoff retries on transient network/TLS handshake errors, inspects working tree (`status --porcelain=v1 --untracked-files=all`) and 10 Git busy/in-progress markers (`index.lock`, `MERGE_HEAD`, `REBASE_HEAD`, `sequencer`, etc.), verifies `symbolic-ref` & `HEAD` immediately before merge, and fast-forwards with `--ff-only --no-stat --no-progress --no-autostash --no-overwrite-ignore`.
+  - Automatically aligns its internal timeout budget with `CINDY_JOB_TIMEOUT_SEC` (default 540s) and reports explicit timeout diagnostics without getting buried under Git `\r` progress output.
   - Never overwrites uncommitted changes, non-target branches, or sibling worktrees.
 - **Cindy Plugin Dashboard (`mainView` + `panel`)**
   - **Resident Startup Watchdog**: Automatically checks the background daemon via IPC when Cindy launches and restarts it if stopped.

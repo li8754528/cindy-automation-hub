@@ -14,7 +14,9 @@ const STATE_FILE = path.join(HUB_DIR, 'state.json');
 const LOCK_FILE = path.join(HUB_DIR, 'daemon.lock');
 const LOGS_DIR = path.join(HUB_DIR, 'logs');
 const DAEMON_LOG = path.join(LOGS_DIR, 'daemon.log');
-const VERSION = '1.1.1';
+const VERSION = '1.1.2';
+const DEFAULT_STARTUP_GRACE_SEC = 15;
+const STARTUP_STAGGER_MS = 2000;
 
 const HUB_HASH = crypto.createHash('sha256').update(HUB_DIR.toLowerCase()).digest('hex').slice(0, 12);
 const PIPE_PATH =
@@ -435,10 +437,34 @@ export function computeNextRun(job, jobState, nowMs) {
   return { nextRunAt: null, nextSlotKey: null };
 }
 
-function summarizeOutput(stdout, stderr) {
-  const combined = `${stdout || ''}\n${stderr || ''}`
-    .split(/\r?\n/)
-    .map((l) => l.trim())
+export function getStartupGraceMs(settings) {
+  const raw = settings && settings.startupGraceSec;
+  if (raw === undefined || raw === null || raw === '') {
+    return DEFAULT_STARTUP_GRACE_SEC * 1000;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_STARTUP_GRACE_SEC * 1000;
+  return Math.max(0, Math.min(300, Math.round(n))) * 1000;
+}
+
+export function normalizeTerminalOutput(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => {
+      if (!line.includes('\r')) return line.trim();
+      const parts = line.split('\r').map((p) => p.trim()).filter(Boolean);
+      return parts.length > 0 ? parts[parts.length - 1] : '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function summarizeOutput(stdout, stderr) {
+  const combined = normalizeTerminalOutput(`${stdout || ''}\n${stderr || ''}`)
+    .split('\n')
     .filter(Boolean);
   if (combined.length === 0) return '';
   return combined[combined.length - 1].slice(0, 260);
@@ -447,7 +473,8 @@ function summarizeOutput(stdout, stderr) {
 class AutomationDaemon {
   constructor() {
     this.instanceToken = crypto.randomUUID();
-    this.startedAt = nowIso();
+    this.startedAtMs = Date.now();
+    this.startedAt = new Date(this.startedAtMs).toISOString();
     this.configMtimeMs = 0;
     this.config = { version: 1, settings: {}, managedJobs: [], watchedWindowsTasks: [] };
     this.prevJobSignatures = new Map();
@@ -605,14 +632,16 @@ class AutomationDaemon {
   }
 
   pushAlert({ jobId, jobName, source, severity = 'error', message, stderrSnippet = '' }) {
+    const cleanMsg = normalizeTerminalOutput(message || '执行异常').replace(/\n+/g, ' ');
+    const cleanStderr = normalizeTerminalOutput(stderrSnippet || '');
     const alert = {
       id: crypto.randomUUID(),
       jobId,
       jobName,
       source,
       severity,
-      message: String(message || '执行异常').slice(0, 300),
-      stderrSnippet: String(stderrSnippet || '').slice(0, 800),
+      message: (cleanMsg || '执行异常').slice(0, 300),
+      stderrSnippet: cleanStderr.slice(-800),
       createdAt: nowIso(),
       acknowledged: false,
     };
@@ -693,7 +722,11 @@ class AutomationDaemon {
         cwd,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, ...(job.env || {}) },
+        env: {
+          ...process.env,
+          CINDY_JOB_TIMEOUT_SEC: String(job.timeoutSec),
+          ...(job.env || {}),
+        },
       });
     } catch (spawnErr) {
       const msg = `启动失败: ${spawnErr.message}`;
@@ -836,7 +869,7 @@ class AutomationDaemon {
         source: 'managed',
         severity: 'error',
         message: errMsg,
-        stderrSnippet: stderr.trim().slice(-800),
+        stderrSnippet: normalizeTerminalOutput(stderr).slice(-800),
       });
     }
 
@@ -1276,10 +1309,56 @@ class AutomationDaemon {
     });
   }
 
+  applyStartupGraceSchedule() {
+    const graceMs = getStartupGraceMs(this.config.settings);
+    if (graceMs <= 0) return;
+    const nowMs = Date.now();
+    const earliestMs = this.startedAtMs + graceMs;
+    let dueIndex = 0;
+
+    for (const job of this.config.managedJobs) {
+      if (!job.enabled || job.schedule?.type === 'manual') continue;
+      const js = this.state.jobs[job.id];
+      if (!js || js.status === 'running') continue;
+      if (!js.nextRunAt) {
+        const next = computeNextRun(job, js, nowMs);
+        js.nextRunAt = next.nextRunAt ? new Date(next.nextRunAt).toISOString() : null;
+        js.nextSlotKey = next.nextSlotKey;
+      }
+      if (!js.nextRunAt) continue;
+      const scheduledMs = Date.parse(js.nextRunAt);
+      if (!Number.isFinite(scheduledMs) || scheduledMs >= earliestMs) continue;
+
+      if (job.schedule?.type === 'daily') {
+        const catchUpMs = Math.max(60, Number(job.schedule.catchUpWindowSec ?? 300)) * 1000;
+        if (earliestMs - scheduledMs > catchUpMs) {
+          // Expired daily slot beyond catch-up window: advance watermark instead of deferring an outdated slot
+          js.lastDailySlotAtMs = Math.max(Number(js.lastDailySlotAtMs) || 0, scheduledMs);
+          const next = computeNextRun(job, js, earliestMs);
+          js.nextRunAt = next.nextRunAt ? new Date(next.nextRunAt).toISOString() : null;
+          js.nextSlotKey = next.nextSlotKey;
+          continue;
+        }
+      }
+
+      js.nextRunAt = new Date(earliestMs + dueIndex * STARTUP_STAGGER_MS).toISOString();
+      dueIndex++;
+    }
+
+    if (dueIndex > 0) {
+      logDaemon(
+        `Deferred ${dueIndex} startup-due job(s) by ${Math.round(graceMs / 1000)}s startup grace window (${Math.round(STARTUP_STAGGER_MS / 1000)}s stagger).`
+      );
+    }
+  }
+
   tick() {
     this.loadConfig(false);
 
     const nowMs = Date.now();
+    const graceEndMs = this.startedAtMs + getStartupGraceMs(this.config.settings);
+    const inStartupGrace = nowMs < graceEndMs;
+
     for (const job of this.config.managedJobs) {
       if (!job.enabled) continue;
       const js = this.state.jobs[job.id];
@@ -1289,6 +1368,7 @@ class AutomationDaemon {
         js.nextRunAt = next.nextRunAt ? new Date(next.nextRunAt).toISOString() : null;
         js.nextSlotKey = next.nextSlotKey;
       }
+      if (inStartupGrace) continue;
       if (js.nextRunAt && nowMs >= Date.parse(js.nextRunAt)) {
         if (job.schedule?.type === 'daily') {
           const slotMs = Date.parse(js.nextRunAt);
@@ -1326,6 +1406,7 @@ class AutomationDaemon {
     // OS-level exclusive Named Pipe guarantees single instance without race windows
     await this.startIpcServer();
     this.loadConfig(true);
+    this.applyStartupGraceSchedule();
     this.persistState();
     logDaemon(`Automation Hub daemon v${VERSION} started (pid=${process.pid}, pipe=${PIPE_PATH}).`);
 

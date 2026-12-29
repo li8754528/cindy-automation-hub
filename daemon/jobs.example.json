@@ -3,7 +3,8 @@
   "settings": {
     "windowsToastOnError": true,
     "watchWindowsTasksIntervalSec": 60,
-    "maxLogBytes": 262144
+    "maxLogBytes": 262144,
+    "startupGraceSec": 15
   },
   "managedJobs": [
     {
@@ -25,7 +26,7 @@
         "origin"
       ],
       "cwd": "C:\\path\\to\\automation-hub",
-      "timeoutSec": 300,
+      "timeoutSec": 600,
       "quietSuccess": false
     },
     {
