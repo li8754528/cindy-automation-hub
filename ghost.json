@@ -3,13 +3,13 @@
   "minCindyVersion": "0.1.204",
   "id": "automation-hub",
   "name": "自动化管家",
-  "version": "1.0.4",
-  "releaseNotes": "优化后台守护器 v1.1.2 与仓库同步脚本：新增冷启动 15 秒宽限与错峰调度、清洗 \\r 进度条与 ANSI 控制符避免摘要截断、透传任务超时至脚本；仓库同步改用 --no-stat --no-progress、新增瞬态网络/TLS 重试并明确输出超时诊断。",
+  "version": "1.0.5",
+  "releaseNotes": "新增 macOS 后台守护进程与 LaunchAgent 一键部署支持（daemon v1.2.0）：支持 Unix Socket 过长路径回退与僵尸套接字自动恢复、POSIX 进程组超时强杀、macOS 原生通知与 LaunchAgent 状态监控、launchctl 自检拉起，并同步适配界面文案与默认命令模板。",
   "entry": "main.js",
   "launch": "resident",
   "command": "自动化",
   "icon": "assets/icon.png",
-  "description": "统一管理并监控本机自动化脚本、Cindy 仓库定时同步、Windows 计划任务与 Cindy 定时任务，支持启动自检保活与报错提醒。",
+  "description": "统一管理并监控本机自动化脚本、Cindy 仓库定时同步、系统计划任务（Windows / macOS launchd）与 Cindy 定时任务，支持启动自检保活与报错提醒。",
   "whenToUse": "用户想查看本机自动化脚本、管理定时任务、同步 Cindy 仓库、排查脚本报错或启停守护调度器时",
   "readme": {
     "en": "intro/en.md",
@@ -45,7 +45,7 @@
   "tools": [
     {
       "name": "get_automation_overview",
-      "description": "只读查询自动化管家全景状态，包含后台守护器健康度、托管脚本清单、受监控的 Windows 计划任务、未读报错告警与本机 Cindy 定时任务（不返回自定义环境变量明文）。",
+      "description": "只读查询自动化管家全景状态，包含后台守护器健康度、托管脚本清单、受监控的系统计划任务（Windows 计划任务 / macOS LaunchAgent）、未读报错告警与本机 Cindy 定时任务（不返回自定义环境变量明文）。",
       "parameters": {
         "type": "object",
         "properties": {}
