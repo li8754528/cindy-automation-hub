@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Automation Hub</title>
+  <link rel="stylesheet" href="main-view.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="title-row">
+          <h1 id="pageTitle">自动化管家</h1>
+          <span id="daemonPill" class="pill pill-muted">
+            <span class="dot"></span>
+            <span id="daemonPillText">检查中...</span>
+          </span>
+        </div>
+        <p id="pageSubtitle" class="subtitle">统一管理本机自动化脚本、仓库自动同步、系统计划任务与 Cindy 定时任务</p>
+      </div>
+      <div class="topbar-actions">
+        <button id="btnEnsureDaemon" class="btn btn-secondary" type="button">启动守护器</button>
+        <button id="btnDaemonLog" class="btn btn-ghost" type="button">守护日志</button>
+        <button id="btnRefresh" class="btn btn-ghost" type="button">刷新</button>
+        <button id="btnAddJob" class="btn btn-primary" type="button">+ 新增脚本</button>
+      </div>
+    </header>
+
+    <section class="stats-grid" aria-label="Summary">
+      <div class="stat-card">
+        <div class="stat-label" id="lblStatManaged">统一托管脚本</div>
+        <div class="stat-value" id="statManaged">-</div>
+        <div class="stat-meta" id="statManagedSub">-</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label" id="lblStatWindows">系统计划任务</div>
+        <div class="stat-value" id="statWindows">-</div>
+        <div class="stat-meta" id="statWindowsSub">-</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label" id="lblStatCindy">Cindy 定时任务</div>
+        <div class="stat-value" id="statCindy">-</div>
+        <div class="stat-meta" id="statCindySub">-</div>
+      </div>
+      <div class="stat-card" id="statAlertCard">
+        <div class="stat-label" id="lblStatAlerts">未读告警 / 异常项</div>
+        <div class="stat-value" id="statAlerts">-</div>
+        <div class="stat-meta" id="statAlertsSub">-</div>
+      </div>
+    </section>
+
+    <section id="alertBanner" class="alert-banner hidden">
+      <div class="alert-banner-header">
+        <div class="alert-banner-title">
+          <span class="alert-icon">!</span>
+          <span id="alertBannerTitle">检测到脚本执行异常</span>
+        </div>
+        <button id="btnAckAll" class="btn btn-sm btn-danger-outline" type="button">全部标为已读</button>
+      </div>
+      <div id="alertList" class="alert-list"></div>
+    </section>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="managed" role="tab" aria-selected="true" id="tabManaged">托管脚本</button>
+      <button class="tab" data-tab="windows" role="tab" aria-selected="false" id="tabWindows">系统计划任务</button>
+      <button class="tab" data-tab="cindy" role="tab" aria-selected="false" id="tabCindy">Cindy 定时任务</button>
+      <button class="tab" data-tab="alerts" role="tab" aria-selected="false" id="tabAlerts">告警记录</button>
+    </nav>
+
+    <main class="content">
+      <section id="panel-managed" class="tab-panel active">
+        <div id="managedList" class="cards-list"></div>
+      </section>
+
+      <section id="panel-windows" class="tab-panel">
+        <div class="panel-toolbar">
+          <span id="winHint" class="muted-text">保留高权限 / 系统事件触发的原 Windows 计划任务，在此统一监控状态与报错。</span>
+          <button id="btnRefreshWin" class="btn btn-sm btn-secondary" type="button">立即采集计划任务</button>
+        </div>
+        <div id="windowsList" class="cards-list"></div>
+      </section>
+
+      <section id="panel-cindy" class="tab-panel">
+        <article class="job-card cleanup-card" id="cleanupCard">
+          <div class="job-card-head">
+            <div>
+              <div class="job-title-wrap">
+                <span class="job-title" id="cleanupTitle">自动归档清理一次性已完成定时任务（零 Token）</span>
+                <span id="cleanupStatusPill" class="pill pill-ok"><span class="dot"></span><span id="cleanupStatusText">已启用</span></span>
+              </div>
+              <p id="cleanupDesc" class="job-desc">仅清理全部在线设备上状态为 expired 且非循环（recurring=false）的任务；删前强制归档并回读校验，失败绝不删除。</p>
+            </div>
+            <div class="job-actions">
+              <button id="btnCleanupDryRun" class="btn btn-sm btn-secondary" type="button">干跑预览</button>
+              <button id="btnCleanupNow" class="btn btn-sm btn-primary" type="button">立即归档清理</button>
+              <button id="btnCleanupToggle" class="btn btn-sm btn-ghost" type="button">停用</button>
+            </div>
+          </div>
+          <div class="cleanup-controls">
+            <label class="cleanup-inline" title="每隔多少小时自动扫描一次（1–168 小时）">
+              <span id="lblCleanupIntervalPre">每</span>
+              <input id="fCleanupInterval" type="number" min="1" max="168" step="1" value="6" />
+              <span id="lblCleanupIntervalPost">小时巡检一次</span>
+            </label>
+            <label class="cleanup-inline" title="一次性任务完成后至少保留多少小时才归档清理（1–720 小时）">
+              <span id="lblCleanupAgePre">清理已完成超过</span>
+              <input id="fCleanupAge" type="number" min="1" max="720" step="1" value="24" />
+              <span id="lblCleanupAgePost">小时的任务</span>
+            </label>
+            <span id="cleanupLastMeta" class="muted-text"></span>
+          </div>
+          <div id="cleanupOutput" class="summary-box hidden"></div>
+        </article>
+
+        <div class="panel-toolbar">
+          <div class="filter-group">
+            <button class="chip active" data-cindy-filter="active" id="chipCindyActive">运行中</button>
+            <button class="chip" data-cindy-filter="paused" id="chipCindyPaused">已暂停</button>
+            <button class="chip" data-cindy-filter="all" id="chipCindyAll">全部</button>
+          </div>
+          <span id="cindyHint" class="muted-text">同步展示本机 Cindy 定时任务（脚本模式与 Agent 模式）</span>
+        </div>
+        <div id="cindyList" class="cards-list"></div>
+      </section>
+
+      <section id="panel-alerts" class="tab-panel">
+        <div class="panel-toolbar">
+          <span id="alertsHint" class="muted-text">所有托管脚本与系统计划任务的历史异常告警</span>
+          <button id="btnAckAllTab" class="btn btn-sm btn-secondary" type="button">全部标为已读</button>
+        </div>
+        <div id="alertsHistoryList" class="cards-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Log Drawer Modal -->
+  <div id="logModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="logModal"></div>
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <div>
+          <h2 id="logModalTitle">运行日志</h2>
+          <div id="logModalPath" class="mono muted-text"></div>
+        </div>
+        <div class="modal-header-actions">
+          <button id="btnReloadLog" class="btn btn-sm btn-secondary" type="button">刷新日志</button>
+          <button id="btnCloseLog" class="btn btn-sm btn-ghost" data-close="logModal" type="button">关闭</button>
+        </div>
+      </div>
+      <pre id="logContent" class="log-pre"></pre>
+    </div>
+  </div>
+
+  <!-- Add / Edit Job Modal -->
+  <div id="jobModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="jobModal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="jobModalTitle">新增托管脚本</h2>
+        <button id="btnCloseJobModal" class="btn btn-sm btn-ghost" data-close="jobModal" type="button">关闭</button>
+      </div>
+      <form id="jobForm" class="form-grid">
+        <div class="field-row">
+          <label for="fJobId" id="lblJobId">任务 ID</label>
+          <input id="fJobId" name="id" required placeholder="my-daily-script" />
+        </div>
+        <div class="field-row">
+          <label for="fJobName" id="lblJobName">任务名称</label>
+          <input id="fJobName" name="name" required placeholder="例如：定时备份数据" />
+        </div>
+        <div class="field-row full">
+          <label for="fJobDesc" id="lblJobDesc">说明</label>
+          <input id="fJobDesc" name="description" placeholder="简述用途与预期结果" />
+        </div>
+        <div class="field-row">
+          <label for="fScheduleType" id="lblScheduleType">调度模式</label>
+          <select id="fScheduleType" name="scheduleType">
+            <option value="interval" id="optInterval">固定间隔</option>
+            <option value="daily" id="optDaily">每天定时</option>
+            <option value="manual" id="optManual">仅手动执行</option>
+          </select>
+        </div>
+        <div class="field-row" id="rowInterval">
+          <label for="fIntervalVal" id="lblInterval">执行间隔</label>
+          <div class="inline-inputs">
+            <input id="fIntervalVal" type="number" min="1" value="2" />
+            <select id="fIntervalUnit">
+              <option value="60" id="optUnitMin">分钟</option>
+              <option value="3600" id="optUnitHour" selected>小时</option>
+              <option value="1" id="optUnitSec">秒</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-row hidden" id="rowDaily">
+          <label for="fDailyTimes" id="lblDailyTimes">每日时间（逗号分隔）</label>
+          <input id="fDailyTimes" placeholder="12:30 或 09:00,21:00" value="12:30" />
+        </div>
+        <div class="field-row">
+          <label for="fCommand" id="lblCommand">可执行程序</label>
+          <input id="fCommand" required placeholder="node / powershell.exe / python" value="powershell.exe" />
+        </div>
+        <div class="field-row">
+          <label for="fTimeoutSec" id="lblTimeout">超时（秒）</label>
+          <input id="fTimeoutSec" type="number" min="5" max="7200" value="180" />
+        </div>
+        <div class="field-row full">
+          <label for="fArgs" id="lblArgs">启动参数（每行一个参数）</label>
+          <textarea id="fArgs" rows="3" placeholder="-NoProfile&#10;-ExecutionPolicy&#10;Bypass&#10;-File&#10;C:\path\to\script.ps1"></textarea>
+        </div>
+        <div class="field-row full">
+          <label for="fCwd" id="lblCwd">工作目录</label>
+          <input id="fCwd" placeholder="C:\path\to\workdir" />
+        </div>
+        <div class="field-row checkbox-row">
+          <label><input id="fEnabled" type="checkbox" checked /> <span id="lblEnabled">启用自动调度</span></label>
+          <label><input id="fRunOnStart" type="checkbox" /> <span id="lblRunOnStart">守护器启动后立即跑一次</span></label>
+        </div>
+        <div class="modal-footer full">
+          <button class="btn btn-ghost" data-close="jobModal" type="button" id="btnCancelJob">取消</button>
+          <button class="btn btn-primary" type="submit" id="btnSaveJob">保存并热重载</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="main-view.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+*.cindy
+*.log
+*.tmp
+node_modules/
+.DS_Store
+Thumbs.db
+daemon/jobs.json
+daemon/jobs.json.bak
+daemon/state.json
+daemon/daemon.lock
+daemon/cleanup-config.json
+daemon/logs/

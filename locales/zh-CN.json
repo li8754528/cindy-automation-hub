@@ -1,0 +1,66 @@
+{
+  "name": "自动化管家",
+  "description": "统一管理并监控本机自动化脚本、Cindy 仓库定时同步、Windows 计划任务与 Cindy 定时任务，支持启动自检保活与报错提醒。",
+  "whenToUse": "用户想查看本机自动化脚本、管理定时任务、同步 Cindy 仓库、排查脚本报错或启停守护调度器时",
+  "mainView": {
+    "title": "自动化管家"
+  },
+  "panel": {
+    "title": "自动化管家"
+  },
+  "tools": {
+    "get_automation_overview": {
+      "description": "只读查询自动化管家全景状态，包含后台守护器健康度、托管脚本清单、受监控的 Windows 计划任务、未读报错告警与本机 Cindy 定时任务（不返回自定义环境变量明文）。"
+    },
+    "ensure_daemon_running": {
+      "description": "检查本机自动化后台守护进程是否在运行，若未运行则通过本机启动脚本拉起并返回 PID 与状态。"
+    },
+    "run_managed_job": {
+      "description": "对统一调度器中的某个托管脚本执行立即运行、停止正在运行的实例或读取近期滚动日志（最多返回最近 16 KB）。执行或停止操作会影响本机后台脚本运行。",
+      "parameters": {
+        "/properties/jobId": {
+          "title": "任务 ID",
+          "description": "托管任务 ID（如 cindy-repo-sync、open-artifact-keepalive、xueqiu-daily-fetch；查看守护日志可传 daemon）。"
+        },
+        "/properties/action": {
+          "title": "操作类型",
+          "description": "run 表示立即执行，stop 表示停止正在运行的实例，logs 表示读取近期日志。"
+        }
+      }
+    },
+    "cleanup_expired_schedules": {
+      "description": "零 Token 归档并清理全部在线设备上已完成（expired）且为一次性（recurring=false）的定时任务。删除前强制写入本机 expired-schedules-YYYY-MM.jsonl 并回读校验，校验失败绝不删除。默认 dryRun=true 仅预览不删除。",
+      "parameters": {
+        "/properties/dryRun": {
+          "title": "仅预览不删除",
+          "description": "默认 true 仅返回将清理的候选任务清单；传 false 时先归档校验再永久删除对应一次性过期任务。"
+        },
+        "/properties/minAgeHours": {
+          "title": "完成最小间隔（小时）",
+          "description": "可选，覆盖默认 24 小时阈值（范围 1–720）。"
+        }
+      }
+    },
+    "manage_job_config": {
+      "description": "新增、修改、启停或删除本机 jobs.json 中的托管脚本配置并通知后台守护进程热重载。该操作会修改本机自动执行的命令清单，每次调用需用户确认。",
+      "parameters": {
+        "/properties/action": {
+          "title": "操作类型",
+          "description": "upsert 表示新增或修改，toggle 表示切换启停，delete 表示删除托管任务。"
+        },
+        "/properties/job": {
+          "title": "任务配置",
+          "description": "action 为 upsert 时必填的任务配置对象（含 id、name、schedule、command 等）。"
+        },
+        "/properties/jobId": {
+          "title": "任务 ID",
+          "description": "action 为 toggle 或 delete 时必填的目标任务 ID。"
+        },
+        "/properties/enabled": {
+          "title": "是否启用",
+          "description": "action 为 toggle 时必填，true 为启用、false 为停用。"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "settings": {
+    "windowsToastOnError": true,
+    "watchWindowsTasksIntervalSec": 60,
+    "maxLogBytes": 262144
+  },
+  "managedJobs": [
+    {
+      "id": "cindy-repo-sync",
+      "name": "Cindy Repo Auto-Sync",
+      "description": "Safely sync local Cindy git repo every 2 hours (fetch first; fast-forward only on clean main)",
+      "category": "repo",
+      "enabled": true,
+      "schedule": {
+        "type": "interval",
+        "intervalSec": 7200
+      },
+      "runOnStart": true,
+      "command": "node",
+      "args": [
+        "scripts/sync-cindy-repo.mjs",
+        "C:\\path\\to\\cindy",
+        "main",
+        "origin"
+      ],
+      "cwd": "C:\\path\\to\\automation-hub",
+      "timeoutSec": 300,
+      "quietSuccess": false
+    },
+    {
+      "id": "open-artifact-keepalive",
+      "name": "Open Artifact Shared Page Keepalive",
+      "description": "Poll active Open Artifact shared pages every 30s; distinguish stale endpoints from real errors",
+      "category": "keepalive",
+      "enabled": true,
+      "schedule": {
+        "type": "interval",
+        "intervalSec": 30
+      },
+      "runOnStart": true,
+      "command": "node",
+      "args": [
+        "scripts/run-keepalive.mjs"
+      ],
+      "cwd": "C:\\path\\to\\automation-hub",
+      "timeoutSec": 45,
+      "quietSuccess": true
+    }
+  ],
+  "watchedWindowsTasks": [
+    {
+      "taskName": "Example-Elevated-Task",
+      "label": "Example Elevated Windows Task",
+      "description": "Keep SYSTEM/Highest privilege Windows tasks native while monitoring status and failures here",
+      "scriptPath": "C:\\path\\to\\script.ps1",
+      "alertOnError": true
+    }
+  ]
+}

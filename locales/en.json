@@ -1,0 +1,66 @@
+{
+  "name": "Automation Hub",
+  "description": "Manage local automation scripts, Cindy repo auto-sync, Windows scheduled tasks, and Cindy schedules in one dashboard with error alerts.",
+  "whenToUse": "When the user wants to inspect local automation scripts, sync the Cindy repo, check script errors, manage schedules, or check the background automation daemon.",
+  "mainView": {
+    "title": "Automation Hub"
+  },
+  "panel": {
+    "title": "Automation Hub"
+  },
+  "tools": {
+    "get_automation_overview": {
+      "description": "Read the unified automation dashboard snapshot, including daemon health, managed local scripts, watched Windows scheduled tasks, unread error alerts, and local Cindy schedules (custom env secrets are omitted)."
+    },
+    "ensure_daemon_running": {
+      "description": "Check whether the local Automation Hub background daemon is running and start it automatically if stopped."
+    },
+    "run_managed_job": {
+      "description": "Run a managed local script immediately, stop a currently running job, or read its recent rolling log output (up to 16 KB). Requires per-call approval.",
+      "parameters": {
+        "/properties/jobId": {
+          "title": "Job ID",
+          "description": "ID of the managed job (for example: cindy-repo-sync, open-artifact-keepalive, xueqiu-daily-fetch, or daemon for daemon logs)."
+        },
+        "/properties/action": {
+          "title": "Action",
+          "description": "Use run to execute immediately, stop to terminate a running job, or logs to read recent log lines."
+        }
+      }
+    },
+    "cleanup_expired_schedules": {
+      "description": "Archive and clean up expired one-shot (recurring=false) Cindy schedules across online devices with zero LLM tokens. Strictly writes and verifies expired-schedules-YYYY-MM.jsonl before any deletion. Defaults to dryRun=true.",
+      "parameters": {
+        "/properties/dryRun": {
+          "title": "Preview only (dry run)",
+          "description": "Defaults to true to preview candidates without deleting; pass false to archive, verify, and delete."
+        },
+        "/properties/minAgeHours": {
+          "title": "Minimum age after completion (hours)",
+          "description": "Optional override for the default 24-hour completion threshold (1–720)."
+        }
+      }
+    },
+    "manage_job_config": {
+      "description": "Create, update, toggle, or delete a managed script in the local Automation Hub jobs.json configuration and reload the daemon. Requires per-call approval.",
+      "parameters": {
+        "/properties/action": {
+          "title": "Action",
+          "description": "upsert to create or update a job, toggle to enable/disable, or delete to remove a job."
+        },
+        "/properties/job": {
+          "title": "Job definition",
+          "description": "Job configuration object when action is upsert."
+        },
+        "/properties/jobId": {
+          "title": "Job ID",
+          "description": "Target job ID when action is toggle or delete."
+        },
+        "/properties/enabled": {
+          "title": "Enabled",
+          "description": "Desired enabled state when action is toggle."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <style>
+    .line { stroke: #1c5d6b; }
+    .dot { fill: #b45309; }
+    @media (prefers-color-scheme: dark) {
+      .line { stroke: #7dd3fc; }
+      .dot { fill: #fbbf24; }
+    }
+  </style>
+  <circle class="line" cx="12" cy="12" r="3" fill="none" stroke-width="2"/>
+  <path class="line" d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" fill="none" stroke-width="2" stroke-linecap="round"/>
+  <circle class="dot" cx="19" cy="5" r="2.2"/>
+</svg>
