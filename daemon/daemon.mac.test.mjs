@@ -14,6 +14,9 @@ import {
   parseLaunchctlPrint,
   translateLaunchdResult,
   formatLaunchdTriggers,
+  getHeartbeatFileIntervalMs,
+  computeStateFingerprint,
+  DEFAULT_HEARTBEAT_FILE_INTERVAL_SEC,
 } from './daemon.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -334,6 +337,258 @@ test(
       }
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
       try { if (fs.existsSync(sockPath)) fs.unlinkSync(sockPath); } catch {}
+    }
+  }
+);
+
+test('getHeartbeatFileIntervalMs defaults to 180s, clamps to 60-300s, and supports 0/false for IPC-only mode', () => {
+  assert.equal(DEFAULT_HEARTBEAT_FILE_INTERVAL_SEC, 180);
+  assert.equal(getHeartbeatFileIntervalMs({}, {}), 180_000);
+  assert.equal(getHeartbeatFileIntervalMs({ heartbeatFileIntervalSec: 10 }, {}), 60_000);
+  assert.equal(getHeartbeatFileIntervalMs({ heartbeatFileIntervalSec: 120 }, {}), 120_000);
+  assert.equal(getHeartbeatFileIntervalMs({ heartbeatFileIntervalSec: 999 }, {}), 300_000);
+  assert.equal(getHeartbeatFileIntervalMs({ heartbeatFileIntervalSec: 0 }, {}), 0);
+  assert.equal(getHeartbeatFileIntervalMs({ heartbeatFileIntervalSec: false }, {}), 0);
+  assert.equal(getHeartbeatFileIntervalMs({ heartbeatFileIntervalSec: -5 }, {}), 0);
+  assert.equal(
+    getHeartbeatFileIntervalMs({ heartbeatFileIntervalSec: 180 }, { CINDY_AUTOMATION_HUB_HEARTBEAT_MS: '250' }),
+    250
+  );
+  assert.equal(
+    getHeartbeatFileIntervalMs({ heartbeatFileIntervalSec: 180 }, { CINDY_AUTOMATION_HUB_HEARTBEAT_MS: '0' }),
+    0
+  );
+});
+
+test('computeStateFingerprint ignores volatile heartbeatAt and polledAt while detecting real state changes', () => {
+  const base = {
+    daemon: {
+      pid: 1234,
+      instanceToken: 'tok-1',
+      pipePath: '/tmp/test.sock',
+      startedAt: '2026-12-29T00:00:00.000Z',
+      heartbeatAt: '2026-12-29T00:00:05.000Z',
+      version: '1.2.1',
+      platform: 'darwin',
+      host: 'mac',
+      hubDir: '/tmp/hub',
+      configPath: '/tmp/hub/jobs.json',
+    },
+    jobs: {
+      a: { status: 'idle', runCount: 0, nextRunAt: null },
+    },
+    watchedTasks: {
+      WinTask: { state: 'Ready', ok: true, lastTaskResult: 0, polledAt: '2026-12-29T00:00:05.000Z' },
+    },
+    watchedLaunchAgents: {
+      'app.cindycn.remote-daemon': {
+        state: 'running',
+        pid: 999,
+        runs: 1,
+        ok: true,
+        polledAt: '2026-12-29T00:00:05.000Z',
+      },
+    },
+    alerts: [],
+  };
+
+  const volatileOnly = structuredClone(base);
+  volatileOnly.daemon.heartbeatAt = '2026-12-29T01:00:00.000Z';
+  volatileOnly.watchedTasks.WinTask.polledAt = '2026-12-29T01:00:00.000Z';
+  volatileOnly.watchedLaunchAgents['app.cindycn.remote-daemon'].polledAt = '2026-12-29T01:00:00.000Z';
+
+  assert.equal(computeStateFingerprint(base), computeStateFingerprint(volatileOnly));
+
+  const jobChanged = structuredClone(base);
+  jobChanged.jobs.a.runCount = 1;
+  assert.notEqual(computeStateFingerprint(base), computeStateFingerprint(jobChanged));
+
+  const agentPidChanged = structuredClone(base);
+  agentPidChanged.watchedLaunchAgents['app.cindycn.remote-daemon'].pid = 1000;
+  assert.notEqual(computeStateFingerprint(base), computeStateFingerprint(agentPidChanged));
+
+  const alertAdded = structuredClone(base);
+  alertAdded.alerts.push({ id: 'alert-1', acknowledged: false });
+  assert.notEqual(computeStateFingerprint(base), computeStateFingerprint(alertAdded));
+});
+
+test(
+  'daemon skips disk writes on idle ticks, persists on state change, and decouples daemon.lock heartbeat',
+  { skip: process.platform === 'win32' },
+  async () => {
+    // Subtest A: IPC-only mode (heartbeatFileIntervalSec: 0) -> zero idle writes to both state.json and daemon.lock
+    {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-hub-idle-ipc-'));
+      const sockPath = resolvePipePath(tmpDir, process.platform, {});
+      const statePath = path.join(tmpDir, 'state.json');
+      const lockPath = path.join(tmpDir, 'daemon.lock');
+      fs.writeFileSync(
+        path.join(tmpDir, 'jobs.json'),
+        JSON.stringify(
+          {
+            version: 1,
+            settings: {
+              desktopNotifyOnError: false,
+              startupGraceSec: 0,
+              heartbeatFileIntervalSec: 0,
+            },
+            managedJobs: [
+              {
+                id: 'echo-idle',
+                name: 'Echo Idle Test',
+                enabled: true,
+                schedule: { type: 'manual' },
+                runOnStart: false,
+                command: process.execPath,
+                args: ['-e', 'console.log("state-changed")'],
+                cwd: tmpDir,
+                timeoutSec: 15,
+              },
+            ],
+            watchedLaunchAgents: [],
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+
+      const daemon = spawn(process.execPath, [DAEMON_PATH], {
+        cwd: tmpDir,
+        env: {
+          ...process.env,
+          CINDY_AUTOMATION_HUB_DIR: tmpDir,
+          CINDY_AUTOMATION_HUB_TICK_MS: '80',
+        },
+        stdio: 'ignore',
+      });
+
+      try {
+        const ping1 = await waitForPing(sockPath, 6000);
+        assert.equal(ping1.ok, true);
+        assert.equal(ping1.heartbeatFileIntervalSec, 0);
+
+        // Wait one tick after startup to ensure initial startup settles
+        await new Promise((r) => setTimeout(r, 120));
+        const stateStat1 = fs.statSync(statePath);
+        const lockStat1 = fs.statSync(lockPath);
+
+        // Wait across ~6 idle ticks (500ms at 80ms tick)
+        await new Promise((r) => setTimeout(r, 500));
+        const stateStat2 = fs.statSync(statePath);
+        const lockStat2 = fs.statSync(lockPath);
+
+        assert.equal(stateStat2.ino, stateStat1.ino, 'state.json must not be rewritten during idle ticks');
+        assert.equal(stateStat2.mtimeMs, stateStat1.mtimeMs, 'state.json mtime must remain unchanged when idle');
+        assert.equal(lockStat2.ino, lockStat1.ino, 'daemon.lock must not be rewritten when heartbeatFileIntervalSec=0');
+        assert.equal(lockStat2.mtimeMs, lockStat1.mtimeMs, 'daemon.lock mtime must remain unchanged in IPC-only mode');
+
+        // IPC ping still reports live memory heartbeat without touching disk
+        const ping2 = await ipcCall(sockPath, 'ping');
+        assert.equal(ping2.ok, true);
+        assert.ok(Date.parse(ping2.heartbeatAt) > Date.parse(ping1.heartbeatAt));
+        assert.equal(fs.statSync(statePath).ino, stateStat1.ino);
+        assert.equal(fs.statSync(lockPath).ino, lockStat1.ino);
+
+        // Trigger a real state transition -> state.json MUST persist
+        const runRes = await ipcCall(sockPath, 'run_now', { jobId: 'echo-idle' });
+        assert.equal(runRes.ok, true);
+        for (let i = 0; i < 30; i++) {
+          const ov = await ipcCall(sockPath, 'overview');
+          const j = ov.managedJobs.find((x) => x.id === 'echo-idle');
+          if (j && j.runtime && j.runtime.status === 'ok') break;
+          await new Promise((r) => setTimeout(r, 80));
+        }
+
+        const stateStatAfterRun = fs.statSync(statePath);
+        const persisted = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+        assert.equal(persisted.jobs['echo-idle'].runCount, 1);
+        assert.equal(persisted.jobs['echo-idle'].status, 'ok');
+        assert.ok(
+          stateStatAfterRun.ino !== stateStat1.ino || stateStatAfterRun.mtimeMs !== stateStat1.mtimeMs,
+          'state.json must update after a real job transition'
+        );
+
+        // Wait another ~4 idle ticks -> state.json should stop writing again
+        await new Promise((r) => setTimeout(r, 380));
+        const stateStatIdleAgain = fs.statSync(statePath);
+        assert.equal(stateStatIdleAgain.ino, stateStatAfterRun.ino);
+        assert.equal(stateStatIdleAgain.mtimeMs, stateStatAfterRun.mtimeMs);
+
+        daemon.kill('SIGTERM');
+        await new Promise((resolve) => daemon.on('close', resolve));
+      } finally {
+        if (isPidAlive(daemon.pid)) {
+          try { daemon.kill('SIGKILL'); } catch {}
+        }
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+        try { if (fs.existsSync(sockPath)) fs.unlinkSync(sockPath); } catch {}
+      }
+    }
+
+    // Subtest B: Periodic lock heartbeat mode -> daemon.lock refreshes on schedule while state.json stays idle
+    {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-hub-hb-periodic-'));
+      const sockPath = resolvePipePath(tmpDir, process.platform, {});
+      const statePath = path.join(tmpDir, 'state.json');
+      const lockPath = path.join(tmpDir, 'daemon.lock');
+      fs.writeFileSync(
+        path.join(tmpDir, 'jobs.json'),
+        JSON.stringify(
+          {
+            version: 1,
+            settings: {
+              desktopNotifyOnError: false,
+              startupGraceSec: 0,
+              heartbeatFileIntervalSec: 180,
+            },
+            managedJobs: [],
+            watchedLaunchAgents: [],
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+
+      const daemon = spawn(process.execPath, [DAEMON_PATH], {
+        cwd: tmpDir,
+        env: {
+          ...process.env,
+          CINDY_AUTOMATION_HUB_DIR: tmpDir,
+          CINDY_AUTOMATION_HUB_TICK_MS: '80',
+          CINDY_AUTOMATION_HUB_HEARTBEAT_MS: '220',
+        },
+        stdio: 'ignore',
+      });
+
+      try {
+        await waitForPing(sockPath, 6000);
+        await new Promise((r) => setTimeout(r, 60));
+        const stateStat1 = fs.statSync(statePath);
+        const lockBefore = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+
+        // Wait long enough for at least one periodic lock heartbeat
+        await new Promise((r) => setTimeout(r, 520));
+        const stateStat2 = fs.statSync(statePath);
+        const lockAfter = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+
+        assert.equal(stateStat2.ino, stateStat1.ino, 'state.json must stay untouched while lock heartbeat ticks');
+        assert.equal(stateStat2.mtimeMs, stateStat1.mtimeMs);
+        assert.ok(
+          Date.parse(lockAfter.heartbeatAt) > Date.parse(lockBefore.heartbeatAt),
+          'daemon.lock heartbeatAt must advance on configured heartbeat interval'
+        );
+
+        daemon.kill('SIGTERM');
+        await new Promise((resolve) => daemon.on('close', resolve));
+      } finally {
+        if (isPidAlive(daemon.pid)) {
+          try { daemon.kill('SIGKILL'); } catch {}
+        }
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+        try { if (fs.existsSync(sockPath)) fs.unlinkSync(sockPath); } catch {}
+      }
     }
   }
 );

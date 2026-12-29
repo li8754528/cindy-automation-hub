@@ -151,6 +151,7 @@ const config = {
   settings: {
     desktopNotifyOnError: true,
     watchSystemTasksIntervalSec: 60,
+    heartbeatFileIntervalSec: 180,
     maxLogBytes: 262144,
     startupGraceSec: 15,
   },

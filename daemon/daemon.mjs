@@ -14,9 +14,13 @@ const STATE_FILE = path.join(HUB_DIR, 'state.json');
 const LOCK_FILE = path.join(HUB_DIR, 'daemon.lock');
 const LOGS_DIR = path.join(HUB_DIR, 'logs');
 const DAEMON_LOG = path.join(LOGS_DIR, 'daemon.log');
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const DEFAULT_STARTUP_GRACE_SEC = 15;
 const STARTUP_STAGGER_MS = 2000;
+const DEFAULT_TICK_INTERVAL_MS = 5000;
+export const DEFAULT_HEARTBEAT_FILE_INTERVAL_SEC = 180;
+export const MIN_HEARTBEAT_FILE_INTERVAL_SEC = 60;
+export const MAX_HEARTBEAT_FILE_INTERVAL_SEC = 300;
 
 export function resolvePipePath(hubDir = HUB_DIR, platform = process.platform, env = process.env) {
   if (env && env.CINDY_AUTOMATION_HUB_PIPE) {
@@ -784,6 +788,79 @@ export function getStartupGraceMs(settings) {
   return Math.max(0, Math.min(300, Math.round(n))) * 1000;
 }
 
+export function getHeartbeatFileIntervalMs(settings, env = process.env) {
+  if (env && env.CINDY_AUTOMATION_HUB_HEARTBEAT_MS !== undefined && env.CINDY_AUTOMATION_HUB_HEARTBEAT_MS !== '') {
+    const envMs = Number(env.CINDY_AUTOMATION_HUB_HEARTBEAT_MS);
+    if (Number.isFinite(envMs) && envMs >= 0) {
+      return Math.round(envMs);
+    }
+  }
+  const raw = settings && settings.heartbeatFileIntervalSec;
+  if (raw === false || raw === 0 || raw === '0') {
+    return 0;
+  }
+  if (raw === undefined || raw === null || raw === '') {
+    return DEFAULT_HEARTBEAT_FILE_INTERVAL_SEC * 1000;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    return DEFAULT_HEARTBEAT_FILE_INTERVAL_SEC * 1000;
+  }
+  if (n <= 0) return 0;
+  return (
+    Math.max(MIN_HEARTBEAT_FILE_INTERVAL_SEC, Math.min(MAX_HEARTBEAT_FILE_INTERVAL_SEC, Math.round(n))) *
+    1000
+  );
+}
+
+function getTickIntervalMs(env = process.env) {
+  if (env && env.CINDY_AUTOMATION_HUB_TICK_MS !== undefined && env.CINDY_AUTOMATION_HUB_TICK_MS !== '') {
+    const envMs = Number(env.CINDY_AUTOMATION_HUB_TICK_MS);
+    if (Number.isFinite(envMs) && envMs >= 50 && envMs <= 60000) {
+      return Math.round(envMs);
+    }
+  }
+  return DEFAULT_TICK_INTERVAL_MS;
+}
+
+function stripPolledAtMap(map) {
+  if (!map || typeof map !== 'object') return {};
+  const out = {};
+  for (const key of Object.keys(map).sort()) {
+    const rec = map[key];
+    if (!rec || typeof rec !== 'object') {
+      out[key] = rec;
+      continue;
+    }
+    const { polledAt: _omitPolledAt, ...rest } = rec;
+    out[key] = rest;
+  }
+  return out;
+}
+
+export function computeStateFingerprint(state) {
+  if (!state || typeof state !== 'object') return '';
+  const d = state.daemon && typeof state.daemon === 'object' ? state.daemon : {};
+  const stableDaemon = {
+    pid: d.pid ?? null,
+    instanceToken: d.instanceToken ?? null,
+    pipePath: d.pipePath ?? null,
+    startedAt: d.startedAt ?? null,
+    version: d.version ?? null,
+    platform: d.platform ?? null,
+    host: d.host ?? null,
+    hubDir: d.hubDir ?? null,
+    configPath: d.configPath ?? null,
+  };
+  return JSON.stringify({
+    daemon: stableDaemon,
+    jobs: state.jobs || {},
+    watchedTasks: stripPolledAtMap(state.watchedTasks),
+    watchedLaunchAgents: stripPolledAtMap(state.watchedLaunchAgents),
+    alerts: Array.isArray(state.alerts) ? state.alerts : [],
+  });
+}
+
 export function normalizeTerminalOutput(text) {
   if (!text) return '';
   return String(text)
@@ -824,6 +901,9 @@ class AutomationDaemon {
     this.shuttingDown = false;
     this.lastConfigErrorKey = null;
     this.lastWinPollErrorAlertAt = 0;
+    this.lastPersistedStateFingerprint = null;
+    this.lastHeartbeatWriteMs = 0;
+    this.lastHeartbeatAt = this.startedAt;
   }
 
   loadInitialState() {
@@ -860,7 +940,8 @@ class AutomationDaemon {
     return JSON.stringify({ enabled: job.enabled, schedule: job.schedule, runOnStart: job.runOnStart });
   }
 
-  loadConfig(force = false) {
+  loadConfig(force = false, options = {}) {
+    const persist = options.persist !== false;
     let mtimeMs = 0;
     try {
       const st = fs.statSync(JOBS_FILE);
@@ -873,6 +954,9 @@ class AutomationDaemon {
       this.configMtimeMs = mtimeMs;
       this.lastConfigErrorKey = null;
       this.syncJobStatesWithConfig();
+      if (persist) {
+        this.persistState();
+      }
       logDaemon(
         `Loaded jobs.json (${validated.managedJobs.length} managed jobs, ${validated.watchedWindowsTasks.length} watched Windows tasks, ${validated.watchedLaunchAgents.length} watched LaunchAgents).`
       );
@@ -943,38 +1027,80 @@ class AutomationDaemon {
         this.prevJobSignatures.delete(id);
       }
     }
+    const activeWinTasks = new Set(this.config.watchedWindowsTasks.map((w) => w.taskName));
+    for (const key of Object.keys(this.state.watchedTasks)) {
+      if (!activeWinTasks.has(key)) {
+        delete this.state.watchedTasks[key];
+      }
+    }
+    const activeMacTasks = new Set(this.config.watchedLaunchAgents.map((w) => w.taskName));
+    for (const key of Object.keys(this.state.watchedLaunchAgents)) {
+      if (!activeMacTasks.has(key)) {
+        delete this.state.watchedLaunchAgents[key];
+      }
+    }
   }
 
-  persistState() {
+  persistState(options = {}) {
+    const force = Boolean(options && options.force);
+    const stamp = nowIso();
+    this.lastHeartbeatAt = stamp;
     this.state.daemon = {
       pid: process.pid,
       instanceToken: this.instanceToken,
       pipePath: PIPE_PATH,
       startedAt: this.startedAt,
-      heartbeatAt: nowIso(),
+      heartbeatAt: stamp,
       version: VERSION,
       platform: process.platform,
       host: os.hostname(),
       hubDir: HUB_DIR,
       configPath: JOBS_FILE,
     };
+    const fingerprint = computeStateFingerprint(this.state);
+    if (!force && fingerprint === this.lastPersistedStateFingerprint) {
+      return false;
+    }
     try {
       atomicWriteJson(STATE_FILE, this.state);
+      this.lastPersistedStateFingerprint = fingerprint;
+      return true;
+    } catch (err) {
+      logDaemon(`persistState failed: ${err.message}`);
+      return false;
+    }
+  }
+
+  writeLockFile(nowMs = Date.now()) {
+    const heartbeatAt = new Date(nowMs).toISOString();
+    this.lastHeartbeatAt = heartbeatAt;
+    try {
       atomicWriteJson(LOCK_FILE, {
         pid: process.pid,
         instanceToken: this.instanceToken,
         pipePath: PIPE_PATH,
         startedAt: this.startedAt,
-        heartbeatAt: this.state.daemon.heartbeatAt,
+        heartbeatAt,
         version: VERSION,
         hubDir: HUB_DIR,
       });
+      this.lastHeartbeatWriteMs = nowMs;
+      return true;
     } catch (err) {
-      logDaemon(`persistState failed: ${err.message}`);
+      logDaemon(`writeLockFile failed: ${err.message}`);
+      return false;
     }
   }
 
-  pushAlert({ jobId, jobName, source, severity = 'error', message, stderrSnippet = '' }) {
+  maybeWriteHeartbeatFile(nowMs = Date.now()) {
+    const intervalMs = getHeartbeatFileIntervalMs(this.config.settings);
+    if (intervalMs <= 0) return false;
+    if (nowMs - this.lastHeartbeatWriteMs < intervalMs) return false;
+    return this.writeLockFile(nowMs);
+  }
+
+  pushAlert({ jobId, jobName, source, severity = 'error', message, stderrSnippet = '' }, options = {}) {
+    const persist = options.persist !== false;
     const cleanMsg = normalizeTerminalOutput(message || '执行异常').replace(/\n+/g, ' ');
     const cleanStderr = normalizeTerminalOutput(stderrSnippet || '');
     const alert = {
@@ -999,7 +1125,9 @@ class AutomationDaemon {
     if (notifyEnabled) {
       sendDesktopNotification(`自动化报错 · ${jobName}`, alert.message);
     }
-    this.persistState();
+    if (persist) {
+      this.persistState();
+    }
   }
 
   runJob(job, trigger = 'schedule') {
@@ -1215,14 +1343,17 @@ class AutomationDaemon {
       js.lastError = errMsg;
       js.failCount = (js.failCount || 0) + 1;
       js.consecutiveFails = (js.consecutiveFails || 0) + 1;
-      this.pushAlert({
-        jobId,
-        jobName: (latestJob && latestJob.name) || jobId,
-        source: 'managed',
-        severity: 'error',
-        message: errMsg,
-        stderrSnippet: normalizeTerminalOutput(stderr).slice(-800),
-      });
+      this.pushAlert(
+        {
+          jobId,
+          jobName: (latestJob && latestJob.name) || jobId,
+          source: 'managed',
+          severity: 'error',
+          message: errMsg,
+          stderrSnippet: normalizeTerminalOutput(stderr).slice(-800),
+        },
+        { persist: false }
+      );
     }
 
     js.recentRuns = Array.isArray(js.recentRuns) ? js.recentRuns : [];
@@ -1604,7 +1735,7 @@ class AutomationDaemon {
       // non-fatal
     }
     atomicWriteJson(JOBS_FILE, validated);
-    this.loadConfig(true);
+    this.loadConfig(true, { persist: false });
     this.persistState();
     return result;
   }
@@ -1620,6 +1751,7 @@ class AutomationDaemon {
           instanceToken: this.instanceToken,
           startedAt: this.startedAt,
           heartbeatAt: nowIso(),
+          heartbeatFileIntervalSec: Math.round(getHeartbeatFileIntervalMs(this.config.settings) / 1000),
           version: VERSION,
           platform: process.platform,
           hubDir: HUB_DIR,
@@ -1765,7 +1897,9 @@ class AutomationDaemon {
             ackedCount++;
           }
         }
-        this.persistState();
+        if (ackedCount > 0) {
+          this.persistState();
+        }
         return {
           ok: true,
           ackedCount,
@@ -1944,9 +2078,11 @@ class AutomationDaemon {
   }
 
   tick() {
-    this.loadConfig(false);
+    const cfgRes = this.loadConfig(false, { persist: false });
+    let stateMutated = Boolean(cfgRes && cfgRes.changed);
 
     const nowMs = Date.now();
+    this.lastHeartbeatAt = new Date(nowMs).toISOString();
     const graceEndMs = this.startedAtMs + getStartupGraceMs(this.config.settings);
     const inStartupGrace = nowMs < graceEndMs;
 
@@ -1956,8 +2092,12 @@ class AutomationDaemon {
       if (!js || js.status === 'running') continue;
       if (!js.nextRunAt) {
         const next = computeNextRun(job, js, nowMs);
-        js.nextRunAt = next.nextRunAt ? new Date(next.nextRunAt).toISOString() : null;
-        js.nextSlotKey = next.nextSlotKey;
+        const nextIso = next.nextRunAt ? new Date(next.nextRunAt).toISOString() : null;
+        if (js.nextRunAt !== nextIso || js.nextSlotKey !== next.nextSlotKey) {
+          js.nextRunAt = nextIso;
+          js.nextSlotKey = next.nextSlotKey;
+          stateMutated = true;
+        }
       }
       if (inStartupGrace) continue;
       if (js.nextRunAt && nowMs >= Date.parse(js.nextRunAt)) {
@@ -1970,6 +2110,7 @@ class AutomationDaemon {
             const next = computeNextRun(job, js, nowMs);
             js.nextRunAt = next.nextRunAt ? new Date(next.nextRunAt).toISOString() : null;
             js.nextSlotKey = next.nextSlotKey;
+            stateMutated = true;
             logDaemon(`Skipped expired daily slot for ${job.id} (missed by ${Math.round((nowMs - slotMs) / 1000)}s > catchUpWindow).`);
             continue;
           }
@@ -1978,8 +2119,11 @@ class AutomationDaemon {
       }
     }
 
+    if (stateMutated) {
+      this.persistState();
+    }
     this.pollSystemTasks(false);
-    this.persistState();
+    this.maybeWriteHeartbeatFile(nowMs);
   }
 
   cleanupLockIfOwned() {
@@ -2006,10 +2150,15 @@ class AutomationDaemon {
   async start() {
     // OS-level exclusive Named Pipe (Windows) or locked Unix socket (macOS/Linux) guarantees single instance
     await this.startIpcServer();
-    this.loadConfig(true);
+    this.loadConfig(true, { persist: false });
     this.applyStartupGraceSchedule();
-    this.persistState();
-    logDaemon(`Automation Hub daemon v${VERSION} started (pid=${process.pid}, platform=${process.platform}, pipe=${PIPE_PATH}).`);
+    this.persistState({ force: true });
+    this.writeLockFile();
+    const heartbeatIntervalSec = Math.round(getHeartbeatFileIntervalMs(this.config.settings) / 1000);
+    const tickIntervalMs = getTickIntervalMs();
+    logDaemon(
+      `Automation Hub daemon v${VERSION} started (pid=${process.pid}, platform=${process.platform}, pipe=${PIPE_PATH}, heartbeatFile=${heartbeatIntervalSec > 0 ? `${heartbeatIntervalSec}s` : 'disabled/ipc-only'}).`
+    );
 
     this.pollSystemTasks(true);
     this.tick();
@@ -2020,7 +2169,7 @@ class AutomationDaemon {
       } catch (err) {
         logDaemon(`tick error: ${err.stack || err.message}`);
       }
-    }, 5000);
+    }, tickIntervalMs);
 
     const shutdown = (sig) => {
       if (this.shuttingDown) return;
@@ -2030,6 +2179,7 @@ class AutomationDaemon {
         logDaemon(`Terminating active job ${jobId} (pid=${runCtx.child?.pid}).`);
         killProcessTree(runCtx.child?.pid);
       }
+      this.persistState();
       try { this.ipcServer?.close(); } catch {}
       this.cleanupLockIfOwned();
       process.exit(0);

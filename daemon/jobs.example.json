@@ -3,6 +3,7 @@
   "settings": {
     "windowsToastOnError": true,
     "watchWindowsTasksIntervalSec": 60,
+    "heartbeatFileIntervalSec": 180,
     "maxLogBytes": 262144,
     "startupGraceSec": 15
   },
